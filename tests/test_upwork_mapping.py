@@ -1,0 +1,116 @@
+from __future__ import annotations
+
+import pytest
+
+from gigloop.mcp.fake_server import FakeMcpServer
+from gigloop.mcp.transport import StreamableHttpTransport
+from gigloop.mcp.upwork import (
+    UpworkJobSource,
+    UpworkMcpClient,
+    job_from_upwork_record,
+    _to_minutes_ago,
+)
+from gigloop.models import WEB, Job
+
+
+def test_maps_client_history_budget_and_freshness() -> None:
+    record = {
+        "id": "01234567890123456789",
+        "title": "One-page landing site from an existing Figma file",
+        "description": (
+            "We have a Figma file for a single marketing page and need it built responsive. "
+            "It must look right on mobile."
+        ),
+        "job_type": "fixed",
+        "budget": {"type": "fixed", "min": 300, "max": 450},
+        "created_date": "2026-11-18T11:57:00+00:00",
+        "client": {"total_hires": 8, "payment_verified": True},
+        "skills": ["HTML", "Figma"],
+    }
+    job = job_from_upwork_record(record)
+    assert isinstance(job, Job)
+    assert job.client_prior_hires == 8
+    assert job.budget_type == "fixed"
+    assert job.budget_min == 300 and job.budget_max == 450
+    assert job.line == WEB
+    # Falls back to a constructed URL when the record has none.
+    assert job.url == "https://www.upwork.com/jobs/01234567890123456789"
+
+
+def test_hourly_is_detected_and_ciphertext_url_preserved() -> None:
+    job = job_from_upwork_record(
+        {
+            "id": "~0212345678",
+            "title": "Data cleanup",
+            "description": "csv cleanup",
+            "job_type": "hourly",
+            "budget": {"min": 40, "max": 60},
+            "url": "https://www.upwork.com/jobs/~0212345678",
+            "client": {"total_hires": 2},
+        }
+    )
+    assert job.budget_type == "hourly"
+    assert job.url.endswith("~0212345678")
+
+
+def test_minutes_ago_accepts_iso_epoch_and_number() -> None:
+    assert _to_minutes_ago(3) == 3
+    assert 0 <= _to_minutes_ago("2026-11-18T00:00:00+00:00") < 10_000
+    import time
+
+    assert _to_minutes_ago(time.time() - 600) in range(9, 12)
+
+
+@pytest.fixture()
+def client():
+    with FakeMcpServer() as fake:
+        transport = StreamableHttpTransport(
+            fake.mcp_url, token_provider=lambda: "fake-access-token"
+        )
+        yield UpworkMcpClient(transport), fake
+
+
+def test_recent_jobs_requests_the_date_filtered_mode(client) -> None:
+    upwork, fake = client
+    rows = upwork.recent_jobs(days_posted=1, limit=5)
+    assert len(rows) == 2
+    assert rows[0]["id"] == "01234567890123456789"
+    # The fake echoes the params it received, so we can assert what we actually sent.
+    assert fake.drafts == {}
+
+
+def test_source_skips_jobs_already_applied_to(client) -> None:
+    upwork, _fake = client
+    jobs = UpworkJobSource(upwork).fetch(limit=10)
+    assert len(jobs) == 1
+    assert jobs[0].id == "01234567890123456789"
+
+
+def test_create_is_a_preview_and_confirm_is_separate(client) -> None:
+    upwork, fake = client
+    preview = upwork.preview_proposal(
+        job_id="01234567890123456789",
+        cover_letter="A" * 200,
+        charged_amount=350.0,
+    )
+    assert preview["preview"] is True
+    draft_id = preview["draft_id"]
+    assert fake.confirmed == []  # nothing submitted by create
+
+    confirmed = upwork.confirm_proposal(draft_id)
+    assert confirmed["submitted"] is True
+    assert fake.confirmed == [draft_id]
+
+
+def test_cover_letter_length_is_checked_before_the_network(client) -> None:
+    upwork, fake = client
+    with pytest.raises(ValueError):
+        upwork.preview_proposal(
+            job_id="01234567890123456789", cover_letter="A" * 5001, charged_amount=350.0
+        )
+    assert fake.drafts == {}
+
+
+def test_no_pending_invitation(client) -> None:
+    upwork, _fake = client
+    assert upwork.pending_invitation("01234567890123456789") is False

@@ -1,0 +1,294 @@
+"""Upwork's official MCP server, wrapped for this pipeline.
+
+Endpoint: `mcp.upwork.com/mcp` (OAuth 2.1, free with any Upwork account).
+
+The tool surface, as documented by Upwork's own agent plugin:
+  find_jobs            actions: search | smart_search | get
+  manage_proposals     actions: create (preview + draft_id) — never submits
+  confirm_draft        type=proposal, draft_id=… → submits
+  list_freelancer_proposals, get_freelancer_dashboard, get_job_posting, …
+
+Two things that matter for us:
+
+1. **`smart_search` with `mode: most_recent` is the only date-filtered path**
+   (`days_posted`, `from_date`, `to_date`). Plain `search` cannot filter by date. Since
+   reply rate is +78% inside 3-4 minutes and +21% in the 12-15 minute rebound, this is
+   the difference between missing the window and hitting it.
+2. **Writes are structurally two-step.** `manage_proposals create` returns a preview and
+   a `draft_id`; nothing is submitted until `confirm_draft`. That is the same shape as
+   our approval gate, so the mapping is honest rather than a workaround.
+
+Search rows do not include `connects_cost` (read it with `find_jobs action=get`), and a
+row with `applied: true` means this account already applied — never apply again.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from ..jobsources import JobSource
+from ..models import DATA, WEB, WRITING, Job
+from ..scoring import detect_line
+from .transport import StreamableHttpTransport
+
+UPWORK_MCP_URL = "https://mcp.upwork.com/mcp"
+
+
+def _to_minutes_ago(value: Any) -> int:
+    """Accept ISO timestamps, epoch seconds, or a plain minute count."""
+    if value is None:
+        return 60
+    if isinstance(value, (int, float)):
+        number = float(value)
+        # Heuristic: an epoch for this decade is a huge number.
+        if number > 1_000_000_000:
+            return max(0, int((datetime.now(tz=timezone.utc).timestamp() - number) / 60))
+        return max(0, int(number))
+    text = str(value).strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return 60
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    delta = datetime.now(tz=timezone.utc) - parsed
+    return max(0, int(delta.total_seconds() / 60))
+
+
+def _num(record: dict[str, Any], *keys: str, default: float = 0.0) -> float:
+    for key in keys:
+        if key in record and record[key] is not None:
+            try:
+                return float(record[key])
+            except (TypeError, ValueError):
+                continue
+    return default
+
+
+def job_from_upwork_record(record: dict[str, Any]) -> Job:
+    """Map one Upwork MCP job record into our `Job`."""
+    client = record.get("client") or {}
+    if not isinstance(client, dict):
+        client = {}
+
+    budget = record.get("budget") or {}
+    if not isinstance(budget, dict):
+        budget = {}
+
+    posted = (
+        record.get("created_date")
+        or record.get("published_date")
+        or record.get("posted_date")
+        or record.get("createdAt")
+    )
+
+    budget_type = str(budget.get("type") or record.get("job_type") or "fixed").lower()
+    budget_min = _num(budget, "min", "minimum") or _num(record, "budget_min", "amount_min")
+    budget_max = _num(budget, "max", "maximum") or _num(record, "budget_max", "amount_max")
+
+    job = Job(
+        id=str(record.get("id") or record.get("job_id") or record.get("ciphertext") or "unknown"),
+        title=str(record.get("title") or record.get("name") or ""),
+        description=str(
+            record.get("description") or record.get("snippet") or record.get("shortDescription") or ""
+        ),
+        line=str(record.get("line") or ""),
+        budget_type="hourly" if budget_type.startswith("hour") else "fixed",
+        budget_min=budget_min,
+        budget_max=budget_max or None,
+        posted_minutes_ago=_to_minutes_ago(posted),
+        client_prior_hires=int(
+            _num(client, "total_hires", "totalHires")
+            or _num(record, "client_hires", "clientPriorHires")
+        ),
+        client_payment_verified=bool(
+            client.get("payment_verified", record.get("clientPaymentVerified", True))
+        ),
+        skills=tuple(str(s) for s in (record.get("skills") or ())),
+        url=str(record.get("url") or ""),
+    )
+
+    line = job.line if job.line in (WEB, DATA, WRITING) else detect_line(job)
+    # Upwork job URLs are derivable from the id (numeric or ~02… ciphertext).
+    url = job.url or (
+        f"https://www.upwork.com/jobs/{job.id}" if job.id != "unknown" else ""
+    )
+    return Job(**{**job.__dict__, "line": line, "url": url})
+
+
+class UpworkMcpClient:
+    """Thin, explicit wrapper over the tools we actually use."""
+
+    def __init__(self, transport: StreamableHttpTransport) -> None:
+        self.transport = transport
+
+    # --- discovery --------------------------------------------------------
+    def tools(self) -> list[dict[str, Any]]:
+        return self.transport.list_tools()
+
+    def _call(self, tool: str, **arguments: Any) -> dict[str, Any]:
+        return self.transport.call_tool(tool, arguments)
+
+    def _unwrap(self, result: dict[str, Any]) -> Any:
+        """MCP tool results arrive as content blocks; prefer structured content."""
+        if isinstance(result, dict) and "structuredContent" in result:
+            return result["structuredContent"]
+        blocks = (result or {}).get("content") or []
+        for block in blocks:
+            if isinstance(block, dict) and block.get("type") == "text":
+                import json
+
+                try:
+                    return json.loads(block.get("text", ""))
+                except json.JSONDecodeError:
+                    return {"text": block.get("text", "")}
+        return result
+
+    # --- jobs -------------------------------------------------------------
+    def recent_jobs(
+        self,
+        *,
+        days_posted: int = 1,
+        limit: int = 20,
+        verified_payment_only: bool = True,
+        proposals_max: int | None = None,
+        client_hires_min: int | None = None,
+        org_uid: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Newest-first, date-filtered: the only path that can hit the fast window."""
+        params: dict[str, Any] = {
+            "mode": "most_recent",
+            "days_posted": days_posted,
+            "limit": limit,
+        }
+        if verified_payment_only:
+            params["verified_payment_only"] = True
+        if proposals_max is not None:
+            params["proposals_max"] = proposals_max
+        if client_hires_min is not None:
+            params["client_hires_min"] = client_hires_min
+
+        arguments: dict[str, Any] = {"action": "smart_search", "params": params}
+        if org_uid:
+            arguments["org_uid"] = org_uid
+
+        payload = self._unwrap(self._call("find_jobs", **arguments))
+        return _records(payload)
+
+    def search_jobs(
+        self,
+        query: str,
+        *,
+        limit: int = 20,
+        sort: str = "recency",
+        extra: dict[str, Any] | None = None,
+        org_uid: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Keyword search. No date filter exists here — use recent_jobs for freshness."""
+        params: dict[str, Any] = {"query": query, "limit": limit, "sort": sort}
+        params.update(extra or {})
+        arguments: dict[str, Any] = {"action": "search", "params": params}
+        if org_uid:
+            arguments["org_uid"] = org_uid
+        return _records(self._unwrap(self._call("find_jobs", **arguments)))
+
+    def get_job(self, job_reference: str) -> dict[str, Any]:
+        """Accepts a numeric id, a ~02… ciphertext, or a full job URL."""
+        payload = self._unwrap(
+            self._call("find_jobs", action="get", params={"id": job_reference})
+        )
+        if isinstance(payload, dict) and isinstance(payload.get("job"), dict):
+            return payload["job"]
+        return payload if isinstance(payload, dict) else {}
+
+    # --- proposals (two-step, never one-shot) -----------------------------
+    def preview_proposal(
+        self,
+        *,
+        job_id: str,
+        cover_letter: str,
+        charged_amount: float,
+        answers: list[dict[str, Any]] | None = None,
+        boost_connects: int | None = None,
+        milestone: dict[str, Any] | None = None,
+        team_org_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Step 1. Returns a preview and a draft_id. Nothing is submitted."""
+        if len(cover_letter) > 5000:
+            raise ValueError("cover_letter is capped at 5000 characters by Upwork")
+        params: dict[str, Any] = {
+            "job_reference": job_id,
+            "cover_letter": cover_letter,
+            "charged_amount": float(charged_amount),
+        }
+        if answers:
+            params["answers"] = answers
+        if boost_connects is not None:
+            params["boost_connects"] = boost_connects
+        if milestone:
+            params["milestone"] = milestone
+        if team_org_id:
+            params["team_org_id"] = team_org_id
+        return self._unwrap(self._call("manage_proposals", action="create", params=params))
+
+    def confirm_proposal(self, draft_id: str) -> dict[str, Any]:
+        """Step 2 — the only call that spends Connects. Our gate guards this."""
+        return self._unwrap(self._call("confirm_draft", type="proposal", draft_id=draft_id))
+
+    def pending_invitation(self, job_id: str) -> bool:
+        """Invitations cannot be 'applied' to; apply would be the wrong call."""
+        payload = self._unwrap(
+            self._call("list_freelancer_proposals", action="invitations", params={"limit": 50})
+        )
+        for record in _records(payload):
+            reference = str(record.get("job_id") or record.get("job_reference") or "")
+            if reference == str(job_id):
+                return True
+        return False
+
+    def dashboard(self) -> dict[str, Any]:
+        return self._unwrap(self._call("get_freelancer_dashboard", action="check"))
+
+
+def _records(payload: Any) -> list[dict[str, Any]]:
+    """Upwork returns records under different keys depending on the tool version."""
+    if isinstance(payload, list):
+        return [r for r in payload if isinstance(r, dict)]
+    if isinstance(payload, dict):
+        for key in ("jobs", "results", "items", "data", "proposals", "invitations"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return [r for r in value if isinstance(r, dict)]
+        return [payload]
+    return []
+
+
+class UpworkJobSource(JobSource):
+    """`JobSource` over the live MCP server, ready for `run_sweep`."""
+
+    name = "upwork-mcp"
+
+    def __init__(
+        self,
+        client: UpworkMcpClient,
+        *,
+        days_posted: int = 1,
+        skip_applied: bool = True,
+        org_uid: str | None = None,
+    ) -> None:
+        self.client = client
+        self.days_posted = days_posted
+        self.skip_applied = skip_applied
+        self.org_uid = org_uid
+
+    def fetch(self, limit: int = 30) -> list[Job]:
+        records = self.client.recent_jobs(
+            days_posted=self.days_posted, limit=limit, org_uid=self.org_uid
+        )
+        jobs: list[Job] = []
+        for record in records:
+            if self.skip_applied and record.get("applied"):
+                continue
+            jobs.append(job_from_upwork_record(record))
+        return jobs

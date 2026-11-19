@@ -1,0 +1,305 @@
+"""Telegram surface.
+
+Imported lazily by the CLI so the offline paths (demo, tests, evals) never require
+python-telegram-bot. Every handler checks the allowlist first: an empty allowlist
+authorises nobody.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from .approval import ApprovalGate
+from .config import Settings
+from .db import Database
+from .jobsources import JobSource
+from .llm import ModelClient
+from .models import PendingAction, Profile
+from .orchestrator import run_sweep
+from .submit import Receipt, SubmitError
+
+
+def handle_approval(
+    *,
+    action: PendingAction,
+    gate: ApprovalGate,
+    db: Database,
+    sender,  # Callable[[PendingAction], Receipt] | None
+    user_id: int,
+    owner_id: int | None = None,
+) -> str:
+    """The whole outcome of one tap: approve, submit, and say exactly what happened.
+
+    Kept free of Telegram types so the dangerous path is testable without a bot token.
+    The gate consumes the action before anything is sent, so a failure here is never
+    retried for the human: an ambiguous confirm must not be sent twice.
+    """
+    decision = gate.approve(
+        action.id,
+        action.content_hash,
+        user_id=user_id,
+        owner_id=action.chat_id if owner_id is None else owner_id,
+    )
+    if not decision.ok:
+        return f"Not sent: {decision.reason}"
+
+    if sender is None:
+        db.record(action.job_id, "send", "no_client", "approved with no client configured")
+        return "Approved, but no Upwork client is configured, so nothing was sent."
+
+    try:
+        receipt = sender(action)
+    except SubmitError as exc:
+        db.record(action.job_id, "send", "failed", str(exc))
+        return f"Approved, but not submitted ({exc.stage}): {exc}"
+    except Exception as exc:  # noqa: BLE001 - the human needs the real reason
+        db.record(action.job_id, "send", "failed", repr(exc))
+        return f"Approved, but the send failed: {exc}"
+
+    if not isinstance(receipt, Receipt):  # a sender that lies about success is worse
+        db.record(action.job_id, "send", "failed", f"unexpected receipt {receipt!r}")
+        return "Approved, but the sender returned no receipt, so nothing is confirmed."
+
+    db.record(action.job_id, "send", "submitted", receipt.draft_id)
+    return f"Submitted to Upwork. Draft {receipt.draft_id}. Connects were spent on this one."
+
+
+def _authorised(settings: Settings, update) -> bool:  # type: ignore[no-untyped-def]
+    user = getattr(update, "effective_user", None)
+    if user is None or user.id is None:
+        return False
+    return settings.is_authorised(int(user.id))
+
+
+def build_application(settings: Settings, db: Database, gate: ApprovalGate, chat_id: int):
+    from telegram import Update
+    from telegram.ext import (
+        Application,
+        CallbackQueryHandler,
+        CommandHandler,
+        ContextTypes,
+    )
+
+    if not settings.telegram_token:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is not set (see .env.example)")
+
+    async def guard(update: Update) -> bool:
+        if not _authorised(settings, update):
+            if update.effective_message:
+                await update.effective_message.reply_text("Not authorised.")
+            return False
+        return True
+
+    async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await guard(update):
+            return
+        await update.effective_message.reply_text(
+            "gigloop ready.\n"
+            "/sweep — run a sweep now\n"
+            "/queue — list pending approvals\n"
+            "/status — counts and expiry\n"
+            "/expire — drop stale approvals"
+        )
+
+    async def sweep(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await guard(update):
+            return
+        runner = context.application.bot_data.get("sweep")
+        if runner is None:
+            await update.effective_message.reply_text("No sweep configured.")
+            return
+        await update.effective_message.reply_text("Sweeping…")
+        queued = runner(chat_id_for_notify=int(update.effective_chat.id))
+        if not queued:
+            await update.effective_message.reply_text("Nothing cleared the bar this sweep.")
+            return
+        await announce(context.bot, int(update.effective_chat.id), queued)
+
+    async def queue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await guard(update):
+            return
+        rows = db.conn.execute(
+            "SELECT id, job_id, expires_at FROM pending_actions "
+            "WHERE status='pending' ORDER BY created_at DESC LIMIT 10"
+        ).fetchall()
+        if not rows:
+            await update.effective_message.reply_text("Nothing pending.")
+            return
+        for row in rows:
+            await update.effective_message.reply_text(
+                f"{row['id']} · {row['job_id']} · expires {int(row['expires_at'])}"
+            )
+
+    async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await guard(update):
+            return
+        await update.effective_message.reply_text(f"Pending: {db.pending_count()}")
+
+    async def expire(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await guard(update):
+            return
+        count = gate.expire()
+        await update.effective_message.reply_text(f"Expired {count}.")
+
+    async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if query is None:
+            return
+        await query.answer()
+
+        # Identity check before anything else: an unauthorised tap is not a decision.
+        if not _authorised(settings, update):
+            await query.edit_message_text("Not authorised.")
+            return
+
+        data = query.data or ""
+        if ":" not in data:
+            await query.edit_message_text("Malformed callback.")
+            return
+
+        verb, action_id = data.split(":", 1)
+        action = db.get_pending(action_id)
+        if action is None:
+            await query.edit_message_text("Unknown or expired action.")
+            return
+
+        user_id = update.effective_user.id if update.effective_user else None
+        if verb == "ok":
+            message = handle_approval(
+                action=action,
+                gate=gate,
+                db=db,
+                sender=context.application.bot_data.get("send_proposal"),
+                user_id=int(user_id or 0),
+            )
+            await query.edit_message_text(message)
+            return
+
+        if verb == "no":
+            decision = gate.reject(action_id)
+            db.record(action.job_id, "send", "rejected")
+            await query.edit_message_text(
+                "Rejected." if decision.ok else f"Already {decision.status}."
+            )
+            return
+
+        await query.edit_message_text("Unknown action.")
+
+    async def on_startup(application) -> None:
+        config = application.bot_data.get("poll")
+        if config is None:
+            return
+        application.create_task(poll_loop(application.bot, config, settings))
+        print(f"polling for new jobs every {config.interval_seconds:g}s")
+
+    application = (
+        Application.builder()
+        .token(settings.telegram_token)
+        .post_init(on_startup)
+        .build()
+    )
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("sweep", sweep))
+    application.add_handler(CommandHandler("queue", queue))
+    application.add_handler(CommandHandler("status", status))
+    application.add_handler(CommandHandler("expire", expire))
+    application.add_handler(CallbackQueryHandler(on_callback))
+    return application
+
+
+@dataclass(frozen=True)
+class PollConfig:
+    """What the background loop needs; set on `bot_data["poll"]` to switch it on."""
+
+    source: JobSource
+    model: ModelClient
+    profile: Profile
+    db_path: Path
+    chat_id: int
+    interval_seconds: float = 75.0
+
+
+async def announce(bot, chat_id: int, queued: list[PendingAction]) -> None:
+    """Deliver each queued draft with its own buttons. Nothing is sent without a tap."""
+    if not queued:
+        return
+    await bot.send_message(chat_id=chat_id, text=f"Queued {len(queued)} for approval.")
+    for action in queued:
+        title = str(action.payload.get("title") or action.job_id)
+        url = str(action.payload.get("url") or "")
+        score = action.payload.get("score")
+        header = f"{title}\n{url}".strip()
+        if score is not None:
+            header = f"[score {score}] {header}"
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"{header}\n\n{action.render}",
+            reply_markup=approval_keyboard(action.id),
+        )
+
+
+def _tick(config: PollConfig, settings: Settings) -> list[PendingAction]:
+    """One sweep in a worker thread, on its own connection.
+
+    A separate SQLite connection is what makes `asyncio.to_thread` safe here: sqlite3
+    objects belong to the thread that created them, and the handlers keep using theirs.
+    """
+    db = Database(config.db_path)
+    try:
+        gate = ApprovalGate(db, ttl_minutes=settings.approval_ttl_minutes)
+        result = run_sweep(
+            source=config.source,
+            db=db,
+            gate=gate,
+            model=config.model,
+            profile=config.profile,
+            settings=settings,
+            chat_id=config.chat_id,
+        )
+        return result.queued
+    finally:
+        db.close()
+
+
+async def poll_loop(bot, config: PollConfig, settings: Settings) -> None:
+    """Sweep every `interval_seconds` and push anything new to the owner.
+
+    Deliberately unkillable: a failed tick is reported once and the loop carries on, so
+    a cold model or a flaky connection cannot silently end the feed. Quiet hours are
+    skipped rather than swept and suppressed.
+    """
+    while True:
+        if not settings.in_quiet_hours(datetime.now().time()):
+            try:
+                queued = await asyncio.to_thread(_tick, config, settings)
+            except Exception as exc:  # noqa: BLE001 - a tick must never end the loop
+                await _safe_send(bot, config.chat_id, f"Poll failed: {exc}")
+            else:
+                if queued:
+                    await announce(bot, config.chat_id, queued)
+        await asyncio.sleep(config.interval_seconds)
+
+
+async def _safe_send(bot, chat_id: int, text: str) -> None:
+    """A blocked bot or a dead network must not take the loop down with it."""
+    try:
+        await bot.send_message(chat_id=chat_id, text=text)
+    except Exception as exc:  # noqa: BLE001 - logged, never raised
+        print(f"could not message {chat_id}: {exc}", file=sys.stderr)
+
+
+def approval_keyboard(action_id: str):
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Send", callback_data=f"ok:{action_id}"),
+                InlineKeyboardButton("✖ Cancel", callback_data=f"no:{action_id}"),
+            ]
+        ]
+    )

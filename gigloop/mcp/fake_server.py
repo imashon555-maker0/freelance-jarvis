@@ -1,0 +1,311 @@
+"""A fake Upwork-shaped MCP server, used by tests.
+
+It speaks enough of the real thing that the transport, the OAuth flow and the job mapping
+are all exercised end to end without credentials: protected resource metadata, an
+authorization server with dynamic registration, PKCE verification, a bearer-protected
+`/mcp` endpoint with `initialize` → `tools/list` → `tools/call`, and the two-step
+proposal write where `create` returns a draft_id and only `confirm_draft` submits.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import Any
+
+JOBS: list[dict[str, Any]] = [
+    {
+        "id": "01234567890123456789",
+        "title": "One-page landing site from an existing Figma file",
+        "description": (
+            "We have a Figma file for a single marketing page and need it built responsive. "
+            "It must look right on mobile, not just desktop. The tricky part is overlapping "
+            "elements on small screens, which usually breaks on real phones."
+        ),
+        "job_type": "fixed",
+        "budget": {"type": "fixed", "min": 300, "max": 450},
+        "created_date": None,  # filled relative to now in _handler
+        "client": {"total_hires": 8, "payment_verified": True},
+        "skills": ["HTML", "CSS", "Figma"],
+        "url": "https://www.upwork.com/jobs/~01234567890123456789",
+        "applied": False,
+    },
+    {
+        "id": "99999999999999999999",
+        "title": "Already applied job",
+        "description": "Landing page, responsive.",
+        "job_type": "fixed",
+        "budget": {"type": "fixed", "min": 500, "max": 600},
+        "created_date": None,
+        "client": {"total_hires": 10, "payment_verified": True},
+        "skills": ["HTML"],
+        "url": "",
+        "applied": True,
+    },
+]
+
+
+class FakeMcpServer:
+    def __init__(self) -> None:
+        self.server: HTTPServer | None = None
+        self.thread: threading.Thread | None = None
+        self.codes: dict[str, dict[str, Any]] = {}
+        self.confirmed: list[str] = []
+        self.drafts: dict[str, dict[str, Any]] = {}
+        self.token_requests = 0
+
+    # --- lifecycle --------------------------------------------------------
+    def __enter__(self) -> FakeMcpServer:
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            # --- helpers
+            def _json(self, payload: dict[str, Any], status: int = 200,
+                      headers: dict[str, str] | None = None) -> None:
+                body = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                for key, value in (headers or {}).items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _read_json(self) -> dict[str, Any]:
+                length = int(self.headers.get("Content-Length", 0))
+                raw = self.rfile.read(length) if length else b"{}"
+                try:
+                    return json.loads(raw or b"{}")
+                except json.JSONDecodeError:
+                    return {}
+
+            def _form(self) -> dict[str, str]:
+                length = int(self.headers.get("Content-Length", 0))
+                raw = self.rfile.read(length).decode() if length else ""
+                return {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+
+            # --- GET
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path in ("/.well-known/oauth-protected-resource",
+                                   "/.well-known/oauth-protected-resource/mcp"):
+                    self._json(
+                        {
+                            "resource": fake.mcp_url,
+                            "authorization_servers": [fake.base_url],
+                            "scopes_supported": ["mcp:tools"],
+                        }
+                    )
+                    return
+                if parsed.path == "/.well-known/oauth-authorization-server":
+                    self._json(
+                        {
+                            "issuer": fake.base_url,
+                            "authorization_endpoint": f"{fake.base_url}/authorize",
+                            "token_endpoint": f"{fake.base_url}/token",
+                            "registration_endpoint": f"{fake.base_url}/register",
+                            "code_challenge_methods_supported": ["S256"],
+                        }
+                    )
+                    return
+                if parsed.path == "/authorize":
+                    params = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+                    if params.get("code_challenge_method") != "S256":
+                        self._json({"error": "pkce_required"}, status=400)
+                        return
+                    code = "code-" + str(len(fake.codes) + 1)
+                    fake.codes[code] = params
+                    location = params["redirect_uri"] + "?" + urllib.parse.urlencode(
+                        {"code": code, "state": params.get("state", "")}
+                    )
+                    self.send_response(302)
+                    self.send_header("Location", location)
+                    self.end_headers()
+                    return
+                self._json({"error": "not found"}, status=404)
+
+            # --- POST
+            def do_POST(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlparse(self.path)
+
+                if parsed.path == "/register":
+                    self._json(
+                        {
+                            "client_id": "fake-client",
+                            "redirect_uris": self._read_json().get("redirect_uris", []),
+                        },
+                        status=201,
+                    )
+                    return
+
+                if parsed.path == "/token":
+                    form = self._form()
+                    fake.token_requests += 1
+                    if form.get("grant_type") == "refresh_token":
+                        self._json(
+                            {"access_token": "refreshed-token", "expires_in": 3600,
+                             "token_type": "Bearer"}
+                        )
+                        return
+                    stored = fake.codes.get(form.get("code", ""))
+                    if stored is None:
+                        self._json({"error": "invalid_grant"}, status=400)
+                        return
+                    verifier = form.get("code_verifier", "")
+                    challenge = (
+                        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+                        .decode()
+                        .rstrip("=")
+                    )
+                    if challenge != stored.get("code_challenge"):
+                        self._json({"error": "invalid_grant", "detail": "pkce"}, status=400)
+                        return
+                    if form.get("redirect_uri") != stored.get("redirect_uri"):
+                        self._json({"error": "invalid_grant", "detail": "redirect"}, status=400)
+                        return
+                    self._json(
+                        {
+                            "access_token": "fake-access-token",
+                            "refresh_token": "fake-refresh-token",
+                            "expires_in": 3600,
+                            "token_type": "Bearer",
+                            "scope": "mcp:tools",
+                        }
+                    )
+                    return
+
+                if parsed.path == "/mcp":
+                    auth = self.headers.get("Authorization", "")
+                    if auth != "Bearer fake-access-token":
+                        self._json(
+                            {"error": "unauthorized"},
+                            status=401,
+                            headers={
+                                "WWW-Authenticate": (
+                                    'Bearer resource_metadata="'
+                                    f'{fake.base_url}/.well-known/oauth-protected-resource"'
+                                )
+                            },
+                        )
+                        return
+                    self._mcp(self._read_json())
+                    return
+
+                self._json({"error": "not found"}, status=404)
+
+            def _mcp(self, payload: dict[str, Any]) -> None:
+                method = payload.get("method")
+                request_id = payload.get("id")
+
+                if method == "initialize":
+                    self._json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": {
+                                "protocolVersion": "2025-11-25",
+                                "capabilities": {"tools": {"listChanged": False}},
+                                "serverInfo": {"name": "fake-upwork", "version": "1"},
+                            },
+                        },
+                        headers={"Mcp-Session-Id": "sess-123"},
+                    )
+                    return
+
+                if method == "notifications/initialized":
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+
+                if method == "tools/list":
+                    self._json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": {
+                                "tools": [
+                                    {"name": "find_jobs", "description": "search jobs"},
+                                    {"name": "manage_proposals", "description": "preview"},
+                                    {"name": "confirm_draft", "description": "submit"},
+                                ]
+                            },
+                        }
+                    )
+                    return
+
+                if method == "tools/call":
+                    params = payload.get("params") or {}
+                    name = params.get("name")
+                    args = params.get("arguments") or {}
+                    self._json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": {"structuredContent": fake.tool_result(name, args)},
+                        }
+                    )
+                    return
+
+                self._json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "error": {"code": -32601, "message": f"unknown method {method}"},
+                    }
+                )
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.base_url = f"http://127.0.0.1:{self.server.server_port}"
+        self.mcp_url = f"{self.base_url}/mcp"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+
+    # --- tool behaviour ---------------------------------------------------
+    def tool_result(self, name: str | None, args: dict[str, Any]) -> dict[str, Any]:
+        from datetime import datetime, timedelta, timezone
+
+        def minutes_ago(minutes: int) -> str:
+            return (datetime.now(tz=timezone.utc) - timedelta(minutes=minutes)).isoformat()
+
+        if name == "find_jobs":
+            action = args.get("action")
+            if action == "get":
+                return {"job": {**JOBS[0], "created_date": minutes_ago(3)}}
+            params = args.get("params") or {}
+            rows = []
+            for index, job in enumerate(JOBS):
+                rows.append({**job, "created_date": minutes_ago(3 + index * 10)})
+            return {"jobs": rows, "params_echo": params}
+
+        if name == "manage_proposals":
+            draft_id = f"draft-{len(self.drafts) + 1}"
+            self.drafts[draft_id] = args.get("params") or {}
+            return {"preview": True, "draft_id": draft_id, "connects_cost": 12}
+
+        if name == "confirm_draft":
+            draft_id = str(args.get("draft_id"))
+            if draft_id not in self.drafts:
+                return {"error": "unknown draft_id"}
+            self.confirmed.append(draft_id)
+            return {"submitted": True, "draft_id": draft_id}
+
+        if name == "list_freelancer_proposals":
+            return {"invitations": []}
+
+        if name == "get_freelancer_dashboard":
+            return {"connects": 42, "invitations": 0, "offers": 0}
+
+        return {"error": f"unknown tool {name}"}

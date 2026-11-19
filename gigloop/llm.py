@@ -1,0 +1,162 @@
+"""Model access.
+
+Production: Ollama's OpenAI-compatible endpoint (`/v1/chat/completions`), so the rest of
+the code never learns which model is installed. Demo/tests: `FakeModel`, which produces
+deterministic drafts that pass the lint — that is what lets the whole pipeline be run
+without a GPU.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Protocol
+
+from .models import DATA, WEB, WRITING, Job, Profile, ProposalDraft
+
+SYSTEM_PROMPT = """You write short freelance proposals. Rules, all mandatory:
+- 100-220 words.
+- Line one mirrors the client's need and names the single most likely problem. No greeting.
+- Never introduce yourself, never restate the job title, never use "I am a..." or "As an experienced...".
+- Quote one risk phrase taken literally from the brief.
+- Three numbered steps, concrete and specific to this brief.
+- End with a next step, not a question. No question marks anywhere.
+Return JSON only, with keys: mirror_line, risk_quote, plan_steps (array of 3 strings), close_line."""
+
+
+class ModelClient(Protocol):
+    def draft(self, job: Job, profile: Profile) -> ProposalDraft: ...
+
+
+def _first_sentence(text: str, limit: int = 220) -> str:
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    match = re.split(r"(?<=[.!?])\s", cleaned)
+    sentence = match[0] if match else cleaned
+    return sentence[:limit].rstrip(" .")
+
+
+def _risk_from_brief(job: Job) -> str:
+    """Pick a real sentence from the brief, preferably one naming a constraint."""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s", re.sub(r"\s+", " ", job.description))]
+    for sentence in sentences:
+        lowered = sentence.lower()
+        if any(
+            token in lowered
+            for token in ("need", "must", "but", "require", "so that", "should", "ensure")
+        ):
+            return sentence[:200]
+    return sentences[0][:200] if sentences and sentences[0] else ""
+
+
+class OllamaClient:
+    """OpenAI-compatible chat client for a local Ollama server."""
+
+    def __init__(self, base_url: str, model: str, timeout: float = 120.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.timeout = timeout
+
+    def _chat(self, system: str, user: str) -> str:
+        import httpx  # imported lazily so offline paths never need it
+
+        response = httpx.post(
+            f"{self.base_url}/chat/completions",
+            json={
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "temperature": 0.3,
+                "response_format": {"type": "json_object"},
+            },
+            timeout=self.timeout,
+        )
+        response.raise_for_status()
+        return response.json()["choices"][0]["message"]["content"]
+
+    def draft(self, job: Job, profile: Profile) -> ProposalDraft:
+        user = json.dumps(
+            {
+                "job_title": job.title,
+                "job_brief": job.description[:3000],
+                "skills": list(job.skills),
+                "service_line": job.line,
+                "my_headline": profile.headline,
+                "my_skills": list(profile.skills),
+                "wedge": profile.wedges.get(job.line, ""),
+            },
+            indent=2,
+        )
+        raw = self._chat(SYSTEM_PROMPT, user)
+        data = json.loads(raw)
+        steps = tuple(str(s) for s in data.get("plan_steps", [])[:3])
+        return ProposalDraft(
+            mirror_line=str(data.get("mirror_line", "")).strip(),
+            risk_quote=str(data.get("risk_quote", "")).strip(),
+            plan_steps=steps or _default_steps(job),
+            close_line=str(data.get("close_line", "")).strip(),
+            line=job.line,
+        )
+
+
+def _default_steps(job: Job) -> tuple[str, ...]:
+    if job.line == DATA:
+        return (
+            "Audit the file and report the exact problems I find, before changing anything.",
+            "Clean and normalise, keeping a script so you can re-run it on next month's file.",
+            "Return the cleaned file plus a short list of what changed and why.",
+        )
+    if job.line == WRITING:
+        return (
+            "Agree the voice with one finished sample piece.",
+            "Write the rest in one pass against that sample.",
+            "Hand over in your format, with a short note on anything I had to interpret.",
+        )
+    return (
+        "Confirm the layout and breakpoints from the file you already have.",
+        "Build the page, then test it on a real phone viewport, not just the desktop.",
+        "Hand over the repo plus a screenshot at each breakpoint.",
+    )
+
+
+# Need statements per line. Deliberately NOT derived from the job title: restating the
+# title measurably lowers reply rate (5.5% vs 6.4%), and the linter blocks it.
+NEEDS = {
+    WEB: "You need a single page taken from the design you already have and made to work on a "
+    "real phone, not just a desktop browser",
+    DATA: "You need this file cleaned into something you can actually import, without losing "
+    "rows or quietly changing values along the way",
+    WRITING: "You need this copy rewritten in one consistent voice without changing any of "
+    "the facts you already have",
+}
+
+
+class FakeModel:
+    """Deterministic offline drafter. Produces lint-clean drafts from the brief alone."""
+
+    def draft(self, job: Job, profile: Profile) -> ProposalDraft:
+        need = NEEDS.get(job.line, NEEDS[WEB])
+        mirror = (
+            f"{need}, and the part that usually goes wrong is the handover: the work arrives, "
+            f"but nobody can tell whether it matches the brief."
+        )
+        plan = _default_steps(job)
+        wedge = profile.wedges.get(job.line, "a narrow, checkable scope")
+        close = (
+            f"Happy to start with one small milestone so you can check the quality against "
+            f"the brief before committing to the rest. My approach here is {wedge}."
+        )
+        return ProposalDraft(
+            mirror_line=mirror,
+            risk_quote=_risk_from_brief(job),
+            plan_steps=plan,
+            close_line=close,
+            line=job.line,
+        )
+
+
+def build_model(settings, *, offline: bool = False) -> ModelClient:
+    if offline:
+        return FakeModel()
+    return OllamaClient(settings.ollama_base_url, settings.model_main)

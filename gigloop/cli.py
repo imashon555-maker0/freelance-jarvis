@@ -1,0 +1,412 @@
+"""Command line entry point."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import tempfile
+from pathlib import Path
+
+from .approval import ApprovalGate
+from .config import Settings
+from .db import Database
+from .evals import run_all
+from .fixtures import DEFAULT_PROFILE
+from .jobsources import Fixtures
+from .llm import FakeModel, build_model
+from .models import Job
+from .orchestrator import run_sweep
+from .proposal import lint
+from .scoring import score_job
+
+
+def _open_db(settings: Settings) -> Database:
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    return Database(settings.db_path)
+
+
+def cmd_demo(args: argparse.Namespace) -> int:
+    settings = Settings.from_env()
+    settings = Settings(**{**settings.__dict__, "db_path": Path(":memory:")})
+    db = Database(":memory:")
+    gate = ApprovalGate(db, ttl_minutes=settings.approval_ttl_minutes)
+
+    result = run_sweep(
+        source=Fixtures(),
+        db=db,
+        gate=gate,
+        model=FakeModel(),
+        profile=DEFAULT_PROFILE,
+        settings=settings,
+        chat_id=1,
+    )
+
+    print("=" * 72)
+    print("DEMO — offline, no Upwork login, no GPU, no network")
+    print("=" * 72)
+    print(f"\n{result.summary()}\n")
+
+    print(f"{'job':10} {'score':>5}  {'fit':>4} {'cli':>4} {'clr':>4} {'frsh':>4} {'val':>4}  note")
+    print("-" * 72)
+    for candidate in result.candidates:
+        score = candidate.score
+        note = score.rejected_reason or (
+            "; ".join(candidate.violations)[:34] if candidate.violations else ""
+        )
+        print(
+            f"{candidate.job.id:10} {score.total:5.2f}  {score.fit:4.2f} {score.client:4.2f} "
+            f"{score.clarity:4.2f} {score.freshness:4.2f} {score.value:4.2f}  {note}"
+        )
+
+    if result.queued:
+        action = result.queued[0]
+        print("\n" + "-" * 72)
+        print(f"PENDING PROPOSAL {action.id} (waiting for one tap)\n")
+        print(action.render)
+        print("\n" + "-" * 72)
+
+        # Each guarantee gets its own fresh action, so no check masks another.
+        tamper_probe = gate.propose(
+            kind="proposal",
+            job_id=action.job_id,
+            chat_id=action.chat_id,
+            payload={"body": action.render},
+            render=action.render,
+        )
+        tampered = gate.approve(tamper_probe.id, "0" * 64)
+        expired_probe = gate.propose(
+            kind="proposal",
+            job_id=action.job_id,
+            chat_id=action.chat_id,
+            payload={"body": action.render},
+            render=action.render,
+        )
+        stale = gate.approve(
+            expired_probe.id, expired_probe.content_hash, now=expired_probe.expires_at + 1
+        )
+
+        decision = gate.approve(action.id, action.content_hash)
+        again = gate.approve(action.id, action.content_hash)
+        print(f"first approve      : ok={decision.ok} ({decision.reason})")
+        print(f"second approve     : ok={again.ok} ({again.reason})  <- at-most-once")
+        print(f"changed content    : ok={tampered.ok} ({tampered.reason})")
+        print(f"expired approval   : ok={stale.ok} ({stale.reason})")
+        print(f"approval TTL       : {settings.approval_ttl_minutes} minutes")
+
+    print("\n" + "=" * 72)
+    print("EVALS")
+    print("=" * 72)
+    with tempfile.TemporaryDirectory() as tmp:
+        suites = run_all(DEFAULT_PROFILE, Path(tmp))
+    failures = [suite for suite in suites if not suite.passed]
+    for suite in suites:
+        print(suite.report())
+        print()
+    print(f"{len(suites) - len(failures)}/{len(suites)} suites passed")
+    return 0 if not failures and result.queued else 1
+
+
+def cmd_score(args: argparse.Namespace) -> int:
+    settings = Settings.from_env()
+    jobs = {job.id: job for job in Fixtures().fetch(100)}
+    job = jobs.get(args.job_id)
+    if job is None:
+        print(f"unknown job {args.job_id!r}; known: {', '.join(jobs)}", file=sys.stderr)
+        return 2
+    score = score_job(job, DEFAULT_PROFILE, settings)
+    print(f"{job.id}  total={score.total}")
+    print(
+        f"fit={score.fit} client={score.client} clarity={score.clarity} "
+        f"freshness={score.freshness} value={score.value}"
+    )
+    if score.rejected:
+        print(f"REJECTED: {score.rejected_reason}")
+    return 0
+
+
+def cmd_lint(args: argparse.Namespace) -> int:
+    path = Path(args.path)
+    if not path.exists():
+        print(f"no such file: {path}", file=sys.stderr)
+        return 2
+    job: Job = Fixtures().fetch(1)[0]
+    if args.job_id:
+        job = next((j for j in Fixtures().fetch(100) if j.id == args.job_id), job)
+    problems = lint(path.read_text(encoding="utf-8"), job)
+    if not problems:
+        print("clean: this draft is safe to send to a human")
+        return 0
+    for problem in problems:
+        print(f"- {problem}")
+    return 1
+
+
+def cmd_expire(_args: argparse.Namespace) -> int:
+    settings = Settings.from_env()
+    db = _open_db(settings)
+    count = ApprovalGate(db, settings.approval_ttl_minutes).expire()
+    print(f"expired {count} pending action(s)")
+    return 0
+
+
+def cmd_serve(_args: argparse.Namespace) -> int:
+    settings = Settings.from_env()
+    if not settings.allowed_user_ids:
+        print(
+            "refusing to start: TELEGRAM_ALLOWED_USER_IDS is empty, which authorises nobody",
+            file=sys.stderr,
+        )
+        return 2
+
+    from .mcp.oauth import TokenStore
+    from .telegram_bot import PollConfig, build_application
+
+    db = _open_db(settings)
+    gate = ApprovalGate(db, settings.approval_ttl_minutes)
+    model = build_model(settings)
+
+    # Live jobs and a live submitter only when we are actually signed in; otherwise the
+    # bot runs fixtures and refuses to pretend a fixture job was submitted.
+    source = Fixtures()
+    sender = None
+    if TokenStore(settings.upwork_token_path).load() is not None:
+        from .mcp.upwork import UpworkJobSource
+        from .submit import submit_action
+
+        client, _store = _upwork_client(settings)
+        source = UpworkJobSource(client, days_posted=1)
+
+        def sender(action):  # deliberately replaces the None placeholder
+            return submit_action(client=client, action=action, db=db)
+    else:
+        print(
+            "no Upwork tokens found: /sweep runs fixture jobs and approvals cannot submit.\n"
+            "Run `gigloop upwork login` first."
+        )
+
+    application = build_application(settings, db, gate, chat_id=0)
+
+    def sweep(chat_id_for_notify: int):
+        result = run_sweep(
+            source=source,
+            db=db,
+            gate=gate,
+            model=model,
+            profile=DEFAULT_PROFILE,
+            settings=settings,
+            chat_id=chat_id_for_notify,
+        )
+        print(result.summary())
+        return result.queued
+
+    application.bot_data["sweep"] = sweep
+    application.bot_data["send_proposal"] = sender
+
+    if sender is not None and settings.poll_interval_seconds > 0:
+        # The owner is the first allowed id; in a private chat that is also the chat id.
+        application.bot_data["poll"] = PollConfig(
+            source=source,
+            model=model,
+            profile=DEFAULT_PROFILE,
+            db_path=settings.db_path,
+            chat_id=min(settings.allowed_user_ids),
+            interval_seconds=float(settings.poll_interval_seconds),
+        )
+    elif settings.poll_interval_seconds <= 0:
+        print("POLL_INTERVAL_SECONDS=0: background polling is off; /sweep still works.")
+
+    print("gigloop running. Ctrl+C to stop.")
+    application.run_polling()
+    return 0
+
+
+def cmd_evals(_args: argparse.Namespace) -> int:
+    with tempfile.TemporaryDirectory() as tmp:
+        suites = run_all(DEFAULT_PROFILE, Path(tmp))
+    failed = [suite for suite in suites if not suite.passed]
+    for suite in suites:
+        print(suite.report())
+        print()
+    return 0 if not failed else 1
+
+
+def _upwork_client(settings: Settings):
+    from .mcp.oauth import OAuthTokenProvider, TokenStore
+    from .mcp.transport import StreamableHttpTransport
+    from .mcp.upwork import UpworkMcpClient
+
+    store = TokenStore(settings.upwork_token_path)
+    transport = StreamableHttpTransport(
+        settings.upwork_mcp_url, token_provider=OAuthTokenProvider(store)
+    )
+    return UpworkMcpClient(transport), store
+
+
+def cmd_upwork_login(args: argparse.Namespace) -> int:
+    from .mcp.oauth import TokenStore, login
+
+    settings = Settings.from_env()
+    store = TokenStore(settings.upwork_token_path)
+    try:
+        tokens = login(settings.upwork_mcp_url, store, open_browser=not args.no_browser)
+    except Exception as exc:  # noqa: BLE001 - surface the real reason to the user
+        print(f"login failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"signed in. Token stored at {store.path}")
+    print(f"expires in {int(tokens.expires_in)}s; refresh token held for renewal")
+    return 0
+
+
+def cmd_upwork_tools(_args: argparse.Namespace) -> int:
+    settings = Settings.from_env()
+    client, _store = _upwork_client(settings)
+    try:
+        tools = client.tools()
+    except Exception as exc:  # noqa: BLE001
+        print(f"could not list tools: {exc}", file=sys.stderr)
+        return 1
+    for tool in tools:
+        print(f"{tool.get('name', '?'):32} {str(tool.get('description', ''))[:70]}")
+    print(f"\n{len(tools)} tools")
+    return 0
+
+
+def cmd_upwork_dashboard(_args: argparse.Namespace) -> int:
+    import json
+
+    settings = Settings.from_env()
+    client, _store = _upwork_client(settings)
+    try:
+        print(json.dumps(client.dashboard(), indent=2)[:2000])
+    except Exception as exc:  # noqa: BLE001
+        print(f"dashboard failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_upwork_search(args: argparse.Namespace) -> int:
+    from .mcp.upwork import job_from_upwork_record
+
+    settings = Settings.from_env()
+    client, _store = _upwork_client(settings)
+    try:
+        records = client.recent_jobs(days_posted=args.days, limit=args.limit)
+    except Exception as exc:  # noqa: BLE001
+        print(f"search failed: {exc}", file=sys.stderr)
+        return 1
+
+    jobs = [job_from_upwork_record(r) for r in records if not r.get("applied")]
+    print(f"{len(jobs)} job(s) from the last {args.days} day(s)\n")
+    print(f"{'job id':20} {'score':>5} {'age':>6} {'hires':>5}  title")
+    print("-" * 78)
+    for job in jobs:
+        score = score_job(job, DEFAULT_PROFILE, settings)
+        note = f"  REJECT: {score.rejected_reason}" if score.rejected else ""
+        print(
+            f"{job.id[:20]:20} {score.total:5.2f} {job.posted_minutes_ago:5}m "
+            f"{job.client_prior_hires:5}  {job.title[:38]}{note}"
+        )
+    return 0
+
+
+def cmd_upwork_sweep(args: argparse.Namespace) -> int:
+    from .mcp.upwork import UpworkJobSource
+
+    settings = Settings.from_env()
+    client, _store = _upwork_client(settings)
+    source = UpworkJobSource(client, days_posted=args.days)
+    db = _open_db(settings)
+    gate = ApprovalGate(db, settings.approval_ttl_minutes)
+    model = FakeModel() if args.offline else build_model(settings)
+
+    try:
+        result = run_sweep(
+            source=source,
+            db=db,
+            gate=gate,
+            model=model,
+            profile=DEFAULT_PROFILE,
+            settings=settings,
+            chat_id=args.chat_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"sweep failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(result.summary())
+    for candidate in result.candidates:
+        note = candidate.score.rejected_reason or "; ".join(candidate.violations)
+        print(f"  {candidate.job.id[:20]:20} {candidate.score.total:4.2f}  {note}")
+    for action in result.queued:
+        print(f"\nqueued {action.id} (expires in {settings.approval_ttl_minutes}m)")
+        print(action.render)
+    print("\nNothing was submitted. Approval is required for every proposal.")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="gigloop", description="Local freelance agent")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    demo = sub.add_parser("demo", help="offline end-to-end run with fixture jobs")
+    demo.set_defaults(func=cmd_demo)
+
+    score = sub.add_parser("score", help="score one fixture job")
+    score.add_argument("job_id")
+    score.set_defaults(func=cmd_score)
+
+    lint_cmd = sub.add_parser("lint", help="lint a proposal draft file")
+    lint_cmd.add_argument("path")
+    lint_cmd.add_argument("--job-id", default=None)
+    lint_cmd.set_defaults(func=cmd_lint)
+
+    expire = sub.add_parser("expire", help="expire stale pending approvals")
+    expire.set_defaults(func=cmd_expire)
+
+    serve = sub.add_parser("serve", help="run the Telegram bot")
+    serve.set_defaults(func=cmd_serve)
+
+    evals = sub.add_parser("evals", help="run the eval suites")
+    evals.set_defaults(func=cmd_evals)
+
+    upwork = sub.add_parser("upwork", help="Upwork MCP: login, tools, search, sweep")
+    up_sub = upwork.add_subparsers(dest="upwork_command", required=True)
+
+    p_login = up_sub.add_parser("login", help="OAuth login (opens your browser)")
+    p_login.add_argument(
+        "--no-browser", action="store_true", help="print the URL instead of opening a browser"
+    )
+    p_login.set_defaults(func=cmd_upwork_login)
+
+    p_tools = up_sub.add_parser("tools", help="list the tools the server exposes")
+    p_tools.set_defaults(func=cmd_upwork_tools)
+
+    p_dash = up_sub.add_parser("dashboard", help="Connects balance, invitations, offers")
+    p_dash.set_defaults(func=cmd_upwork_dashboard)
+
+    p_search = up_sub.add_parser("search", help="date-filtered recent jobs, scored")
+    p_search.add_argument("--days", type=int, default=1)
+    p_search.add_argument("--limit", type=int, default=20)
+    p_search.set_defaults(func=cmd_upwork_search)
+
+    p_sweep = up_sub.add_parser(
+        "sweep", help="full sweep over live jobs; queues approvals, submits nothing"
+    )
+    p_sweep.add_argument("--days", type=int, default=1)
+    p_sweep.add_argument(
+        "--offline", action="store_true", help="use the fake drafter instead of Ollama"
+    )
+    p_sweep.add_argument("--chat-id", type=int, default=0)
+    p_sweep.set_defaults(func=cmd_upwork_sweep)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
