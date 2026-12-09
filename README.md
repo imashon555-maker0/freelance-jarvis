@@ -182,6 +182,16 @@ To verify the whole client without credentials:
 | `gigloop/mcp/upwork.py` | Upwork tools, record mapping, two-step proposals |
 | `gigloop/mcp/fake_server.py` | Fake server for tests: same protocol, no credentials |
 
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) first. In short: tests must pass without a token,
+an Ollama server or an Upwork login, `setup_app/` stays stdlib-only, and no change may
+send anything without an approval.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
+
 ## Not done yet
 
 - **No live Upwork call has been made.** The client is complete and tested against a fake

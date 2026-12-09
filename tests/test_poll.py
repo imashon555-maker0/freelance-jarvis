@@ -77,10 +77,15 @@ def _config(source, tmp_path: Path, *, interval: float = 0.02) -> PollConfig:
     )
 
 
+def _always_awake() -> Settings:
+    """Quiet hours that never cover any minute, so the loop runs whatever the clock says."""
+    return Settings(quiet_start=clock(0, 0), quiet_end=clock(0, 0))
+
+
 def test_a_new_job_is_pushed_once_with_buttons(live_source, tmp_path: Path) -> None:
     fake, source = live_source
     bot = FakeBot()
-    settings = Settings()
+    settings = _always_awake()
 
     async def scenario() -> None:
         async def body() -> None:
@@ -129,7 +134,7 @@ class BrokenSource:
 def test_a_failed_tick_is_reported_and_the_loop_survives(tmp_path: Path) -> None:
     source = BrokenSource()
     bot = FakeBot()
-    settings = Settings()
+    settings = _always_awake()
 
     async def scenario() -> None:
         task = asyncio.create_task(

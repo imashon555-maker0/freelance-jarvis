@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .gates import check_data_cleanup, check_landing_page
 from .jobsources import Fixtures
-from .models import DATA, WEB, WRITING, Job, Profile
+from .models import DATA, WEB, WRITING, Profile
 from .proposal import lint
 from .scoring import client_score, freshness_score
 

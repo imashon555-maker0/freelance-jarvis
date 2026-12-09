@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import time
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from gigloop.mcp.fake_server import FakeMcpServer
@@ -54,10 +57,11 @@ def test_hourly_is_detected_and_ciphertext_url_preserved() -> None:
 
 
 def test_minutes_ago_accepts_iso_epoch_and_number() -> None:
+    # Relative timestamps, so the test does not rot as the calendar moves on.
+    now = datetime.now(tz=timezone.utc)
     assert _to_minutes_ago(3) == 3
-    assert 0 <= _to_minutes_ago("2026-11-18T00:00:00+00:00") < 10_000
-    import time
-
+    assert _to_minutes_ago((now - timedelta(minutes=5)).isoformat()) in range(4, 7)
+    assert _to_minutes_ago((now - timedelta(hours=3)).isoformat()) in range(179, 181)
     assert _to_minutes_ago(time.time() - 600) in range(9, 12)
 
 
