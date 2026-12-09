@@ -182,6 +182,19 @@ class Database:
         self.conn.commit()
         return cursor.rowcount == 1
 
+    def set_shown_hash(self, action_id: str, shown_hash: str) -> bool:
+        """Record the hash of the message that was actually sent to the human.
+
+        Called after the message goes out, so the tap is checked against the text on the
+        screen rather than against the hash stored when the action was queued.
+        """
+        cursor = self.conn.execute(
+            "UPDATE pending_actions SET content_hash = ? WHERE id = ? AND status = 'pending'",
+            (shown_hash, action_id),
+        )
+        self.conn.commit()
+        return cursor.rowcount == 1
+
     def consume_pending(self, action_id: str, content_hash: str, now: float) -> bool:
         """Mark approved exactly once. False for expired, decided, or changed content."""
         cursor = self.conn.execute(

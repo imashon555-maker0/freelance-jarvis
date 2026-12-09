@@ -33,6 +33,16 @@ def content_hash(payload: dict[str, object], render: str) -> str:
     return digest.hexdigest()
 
 
+def text_hash(text: str) -> str:
+    """Hash the exact message text a human was shown.
+
+    The Telegram surface sends a message and then records this hash on the pending
+    action. The tap hashes the message the human is looking at, so the approval is bound
+    to that text and not to a copy of the stored hash.
+    """
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class Decision:
     ok: bool

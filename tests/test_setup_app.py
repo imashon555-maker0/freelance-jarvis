@@ -224,18 +224,30 @@ def test_payload_leaves_a_checkout_alone(tmp_path):
 
 
 # --- the page --------------------------------------------------------------
-def test_page_and_api_serve(tmp_path):
-    session = SetupSession(tmp_path)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(session))
+def _serve(session, token: str = "test-token-123"):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(session, token))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    base = f"http://127.0.0.1:{server.server_address[1]}"
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def test_page_and_api_serve(tmp_path):
+    session = SetupSession(tmp_path)
+    token = "test-token-123"
+    server, base = _serve(session, token)
+    auth = {"X-Setup-Token": token}
     try:
         with urllib.request.urlopen(f"{base}/", timeout=5) as response:
             assert response.status == 200
-            assert b"gigloop" in response.read()
+            page = response.read()
+        assert b"gigloop" in page
+        # The page carries the per-run token for its own API calls, and nothing else.
+        assert token.encode() in page
+        assert b"__SETUP_TOKEN__" not in page
 
-        with urllib.request.urlopen(f"{base}/api/state", timeout=5) as response:
+        with urllib.request.urlopen(
+            urllib.request.Request(f"{base}/api/state", headers=auth), timeout=5
+        ) as response:
             state = json.load(response)
         assert len(state["steps"]) == len(STEPS)
         assert state["busy"] is False
@@ -245,7 +257,7 @@ def test_page_and_api_serve(tmp_path):
             data=json.dumps(
                 {"telegram_token": "1:secret-token", "allowed_user_ids": "42"}
             ).encode(),
-            headers={"Content-Type": "application/json"},
+            headers={**auth, "Content-Type": "application/json"},
             method="POST",
         )
         with urllib.request.urlopen(request, timeout=5) as response:
@@ -256,12 +268,58 @@ def test_page_and_api_serve(tmp_path):
         bad = urllib.request.Request(
             f"{base}/api/step",
             data=json.dumps({"id": "nope"}).encode(),
-            headers={"Content-Type": "application/json"},
+            headers={**auth, "Content-Type": "application/json"},
             method="POST",
         )
         with pytest.raises(urllib.error.HTTPError) as caught:
             urllib.request.urlopen(bad, timeout=5)
         assert caught.value.code == 409
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_api_refuses_a_request_without_the_setup_token(tmp_path):
+    """A page from another site can reach 127.0.0.1, but it cannot read this token."""
+    session = SetupSession(tmp_path)
+    server, base = _serve(session, "right-token")
+    try:
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(f"{base}/api/state", timeout=5)
+        assert caught.value.code == 403
+
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    f"{base}/api/state", headers={"X-Setup-Token": "wrong-token"}
+                ),
+                timeout=5,
+            )
+        assert caught.value.code == 403
+
+        # The shape a cross-site form can send without a preflight: plain text, no token.
+        forged = urllib.request.Request(
+            f"{base}/api/env",
+            data=b'{"telegram_token":"999:attacker"}',
+            headers={"Content-Type": "text/plain"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(forged, timeout=5)
+        assert caught.value.code == 403
+        assert session.values["TELEGRAM_BOT_TOKEN"] == ""
+
+        # Even with the token, a non-JSON body is refused.
+        plain = urllib.request.Request(
+            f"{base}/api/env",
+            data=b'{"telegram_token":"999:attacker"}',
+            headers={"X-Setup-Token": "right-token", "Content-Type": "text/plain"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(plain, timeout=5)
+        assert caught.value.code == 415
+        assert session.values["TELEGRAM_BOT_TOKEN"] == ""
     finally:
         server.shutdown()
         server.server_close()

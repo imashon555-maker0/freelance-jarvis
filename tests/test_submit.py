@@ -23,7 +23,7 @@ from gigloop.mcp.upwork import UpworkJobSource, UpworkMcpClient
 from gigloop.models import Job
 from gigloop.orchestrator import run_sweep
 from gigloop.submit import Receipt, SubmitError, bid_amount, submit_action
-from gigloop.telegram_bot import handle_approval
+from gigloop.telegram_bot import announce_text, handle_approval, mark_shown
 
 
 @pytest.fixture()
@@ -106,6 +106,12 @@ def test_retry_after_a_failed_confirm_reuses_the_draft(signed_in, tmp_path: Path
     assert len(fake.drafts) == 1  # no orphan preview was created for the retry
 
 
+def _shown(db: Database, action) -> str:
+    """Do what `announce` does: bind the action to the message text, then return it."""
+    mark_shown(db, [action])
+    return announce_text(action)
+
+
 def test_button_without_a_client_sends_nothing(tmp_path: Path) -> None:
     db = Database(tmp_path / "gigloop.db")
     gate = ApprovalGate(db)
@@ -117,7 +123,9 @@ def test_button_without_a_client_sends_nothing(tmp_path: Path) -> None:
         render="hello",
     )
 
-    message = handle_approval(action=action, gate=gate, db=db, sender=None, user_id=7)
+    message = handle_approval(
+        action=action, gate=gate, db=db, sender=None, user_id=7, shown_text=_shown(db, action)
+    )
 
     assert "nothing was sent" in message
     assert db.get_pending(action.id).status == "approved"
@@ -139,7 +147,9 @@ def test_button_reports_a_failed_send_instead_of_claiming_success(tmp_path: Path
     def boom(_action):
         raise SubmitError("confirm", "timeout", "draft-9")
 
-    message = handle_approval(action=action, gate=gate, db=db, sender=boom, user_id=9)
+    message = handle_approval(
+        action=action, gate=gate, db=db, sender=boom, user_id=9, shown_text=_shown(db, action)
+    )
 
     assert "not submitted (confirm)" in message
     row = db.conn.execute("SELECT result, detail FROM outcomes").fetchone()
@@ -161,7 +171,9 @@ def test_button_reports_a_submission_and_records_the_draft(tmp_path: Path) -> No
     def ok(_action):
         return Receipt(action_id=_action.id, job_id="j3", draft_id="draft-3", response={})
 
-    message = handle_approval(action=action, gate=gate, db=db, sender=ok, user_id=11)
+    message = handle_approval(
+        action=action, gate=gate, db=db, sender=ok, user_id=11, shown_text=_shown(db, action)
+    )
 
     assert "Submitted" in message and "draft-3" in message
     row = db.conn.execute("SELECT result, detail FROM outcomes").fetchone()
@@ -182,12 +194,85 @@ def test_a_non_owner_tap_is_refused(tmp_path: Path) -> None:
     sent: list[object] = []
 
     message = handle_approval(
-        action=action, gate=gate, db=db, sender=sent.append, user_id=99
+        action=action,
+        gate=gate,
+        db=db,
+        sender=sent.append,
+        user_id=99,
+        shown_text=_shown(db, action),
     )
 
     assert "Not sent" in message
     assert sent == []
     assert db.get_pending(action.id).status == "pending"
+
+
+def test_a_tap_on_text_that_was_not_shown_is_refused(tmp_path: Path) -> None:
+    db = Database(tmp_path / "gigloop.db")
+    gate = ApprovalGate(db)
+    action = gate.propose(
+        kind="proposal",
+        job_id="j5",
+        chat_id=11,
+        payload={"body": "hello", "charged_amount": 200.0},
+        render="hello",
+    )
+    sent: list[object] = []
+
+    message = handle_approval(
+        action=action,
+        gate=gate,
+        db=db,
+        sender=sent.append,
+        user_id=11,
+        shown_text="a different message than the one that was sent",
+    )
+
+    assert "Not sent" in message
+    assert sent == []
+    assert db.get_pending(action.id).status == "pending"
+
+
+def test_a_tap_without_the_shown_text_is_refused(tmp_path: Path) -> None:
+    db = Database(tmp_path / "gigloop.db")
+    gate = ApprovalGate(db)
+    action = gate.propose(
+        kind="proposal",
+        job_id="j6",
+        chat_id=11,
+        payload={"body": "hello", "charged_amount": 200.0},
+        render="hello",
+    )
+    sent: list[object] = []
+
+    message = handle_approval(action=action, gate=gate, db=db, sender=sent.append, user_id=11)
+
+    assert "Not sent" in message
+    assert sent == []
+    assert db.get_pending(action.id).status == "pending"
+
+
+def test_the_tap_is_bound_to_the_message_that_was_sent(tmp_path: Path) -> None:
+    db = Database(tmp_path / "gigloop.db")
+    gate = ApprovalGate(db)
+    action = gate.propose(
+        kind="proposal",
+        job_id="j7",
+        chat_id=11,
+        payload={"body": "hello", "charged_amount": 200.0, "title": "A job"},
+        render="hello",
+    )
+    message = handle_approval(
+        action=action,
+        gate=gate,
+        db=db,
+        sender=None,
+        user_id=11,
+        shown_text=_shown(db, action),
+    )
+
+    assert "Approved" in message
+    assert db.get_pending(action.id).status == "approved"
 
 
 def test_bid_amount() -> None:

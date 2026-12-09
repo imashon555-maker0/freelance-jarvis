@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import secrets
 import sys
 import webbrowser
 from pathlib import Path
@@ -14,12 +15,12 @@ from .server import make_server
 URL_TEMPLATE = "http://{host}:{port}/"
 
 
-def _bind(host: str, port: int, session: SetupSession):
+def _bind(host: str, port: int, session: SetupSession, token: str):
     """Try a few neighbouring ports: a stale installer on 8765 must not block setup."""
     last_error: OSError | None = None
     for candidate in range(port, port + 10):
         try:
-            return make_server(session, host, candidate)
+            return make_server(session, host, candidate, token)
         except OSError as exc:
             last_error = exc
             if exc.errno not in (98, 48, 10048):
@@ -28,7 +29,10 @@ def _bind(host: str, port: int, session: SetupSession):
 
 
 def run_web(session: SetupSession, host: str, port: int, open_browser: bool) -> int:
-    server = _bind(host, port, session)
+    # One secret per run, baked into the page: another web page cannot read it, so it
+    # cannot drive this API even though it can reach 127.0.0.1.
+    token = secrets.token_urlsafe(32)
+    server = _bind(host, port, session, token)
     actual = server.server_address[1]
     shown = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     url = URL_TEMPLATE.format(host=shown, port=actual)

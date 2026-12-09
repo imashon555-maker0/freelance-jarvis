@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="setup-token" content="__SETUP_TOKEN__">
 <title>gigloop setup</title>
 <style>
   :root {
@@ -200,6 +201,18 @@
   var form = document.getElementById("conf");
   var logHasContent = false;
 
+  // The server writes a fresh token into this page. Every API call sends it back, so a
+  // page from another site cannot drive the installer.
+  var setupToken = (document.querySelector('meta[name="setup-token"]') || {}).content || "";
+
+  function apiHeaders(extra) {
+    var headers = { "X-Setup-Token": setupToken };
+    if (extra) {
+      Object.keys(extra).forEach(function (key) { headers[key] = extra[key]; });
+    }
+    return headers;
+  }
+
   function markFor(status) {
     if (status === "ok") return "✓";
     if (status === "fail") return "✕";
@@ -324,7 +337,7 @@
   }
 
   function poll() {
-    fetch("/api/state?since=" + lastLog, { cache: "no-store" })
+    fetch("/api/state?since=" + lastLog, { cache: "no-store", headers: apiHeaders() })
       .then(function (r) { return r.json(); })
       .then(function (data) {
         var fresh = data.log || [];
@@ -343,7 +356,7 @@
     // Clear the log before a new step so its output reads as one block.
     fetch("/api/step", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: apiHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ id: id })
     }).then(function (r) {
       if (!r.ok) return r.json().then(function (e) { throw new Error(e.error || "failed"); });
@@ -369,7 +382,7 @@
 
     fetch("/api/env", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: apiHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(patch)
     }).then(function (r) {
       return r.json().then(function (data) {

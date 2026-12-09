@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from .approval import ApprovalGate
+from .approval import ApprovalGate, text_hash
 from .config import Settings
 from .db import Database
 from .jobsources import JobSource
@@ -31,16 +31,23 @@ def handle_approval(
     sender,  # Callable[[PendingAction], Receipt] | None
     user_id: int,
     owner_id: int | None = None,
+    shown_text: str | None = None,
 ) -> str:
     """The whole outcome of one tap: approve, submit, and say exactly what happened.
 
     Kept free of Telegram types so the dangerous path is testable without a bot token.
     The gate consumes the action before anything is sent, so a failure here is never
     retried for the human: an ambiguous confirm must not be sent twice.
+
+    `shown_text` is the message the human is looking at. The approval is checked against
+    a hash of that text, not against the hash stored when the action was queued.
     """
+    if shown_text is None:
+        return "Not sent: I cannot read the message you tapped, so I cannot check it."
+
     decision = gate.approve(
         action.id,
-        action.content_hash,
+        text_hash(shown_text),
         user_id=user_id,
         owner_id=action.chat_id if owner_id is None else owner_id,
     )
@@ -117,6 +124,7 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate, chat
         if not queued:
             await update.effective_message.reply_text("Nothing cleared the bar this sweep.")
             return
+        mark_shown(db, queued)
         await announce(context.bot, int(update.effective_chat.id), queued)
 
     async def queue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -168,6 +176,8 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate, chat
             return
 
         user_id = update.effective_user.id if update.effective_user else None
+        # The message on the screen is what the human is approving, so hash that.
+        shown_text = query.message.text if query.message is not None else None
         if verb == "ok":
             message = handle_approval(
                 action=action,
@@ -175,6 +185,7 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate, chat
                 db=db,
                 sender=context.application.bot_data.get("send_proposal"),
                 user_id=int(user_id or 0),
+                shown_text=shown_text,
             )
             await query.edit_message_text(message)
             return
@@ -223,21 +234,32 @@ class PollConfig:
     interval_seconds: float = 75.0
 
 
+def announce_text(action: PendingAction) -> str:
+    """The exact message a queued action is shown in. Pure, so its hash is stable."""
+    title = str(action.payload.get("title") or action.job_id)
+    url = str(action.payload.get("url") or "")
+    score = action.payload.get("score")
+    header = f"{title}\n{url}".strip()
+    if score is not None:
+        header = f"[score {score}] {header}"
+    return f"{header}\n\n{action.render}"
+
+
+def mark_shown(db: Database, queued: list[PendingAction]) -> None:
+    """Bind each action to the text it will be shown in, before it is sent."""
+    for action in queued:
+        db.set_shown_hash(action.id, text_hash(announce_text(action)))
+
+
 async def announce(bot, chat_id: int, queued: list[PendingAction]) -> None:
     """Deliver each queued draft with its own buttons. Nothing is sent without a tap."""
     if not queued:
         return
     await bot.send_message(chat_id=chat_id, text=f"Queued {len(queued)} for approval.")
     for action in queued:
-        title = str(action.payload.get("title") or action.job_id)
-        url = str(action.payload.get("url") or "")
-        score = action.payload.get("score")
-        header = f"{title}\n{url}".strip()
-        if score is not None:
-            header = f"[score {score}] {header}"
         await bot.send_message(
             chat_id=chat_id,
-            text=f"{header}\n\n{action.render}",
+            text=announce_text(action),
             reply_markup=approval_keyboard(action.id),
         )
 
@@ -260,6 +282,7 @@ def _tick(config: PollConfig, settings: Settings) -> list[PendingAction]:
             settings=settings,
             chat_id=config.chat_id,
         )
+        mark_shown(db, result.queued)
         return result.queued
     finally:
         db.close()
