@@ -30,6 +30,71 @@ This README is how the code works.
 - **Deny by default.** Timeout, unknown user, mismatched hash → no send.
 - **Owner check.** The callback's user ID must be in `TELEGRAM_ALLOWED_USER_IDS`.
 
+## Windows setup, step by step
+
+You need Windows 10 or 11, a browser, and about 2 GB of disk space. You do **not** need
+admin rights, and you do **not** need to install pip packages yourself.
+
+### 1. Install Python 3.12 or newer
+
+1. Go to https://www.python.org/downloads/ and download the latest Python 3 installer.
+2. Run it. On the first screen, tick **Add python.exe to PATH**.
+3. Click **Install Now**.
+4. Open a Command Prompt and check it: `py -3 --version`. You must see `3.12` or higher.
+
+If you skip step 2, `setup.bat` cannot find Python and stops with a message.
+
+### 2. Get the folder
+
+1. Open https://github.com/imashon555-maker0/freelance-jarvis
+2. Click the green **Code** button, then **Download ZIP**.
+3. Right-click the ZIP file, click **Properties**, tick **Unblock**, then **OK**.
+4. Unzip it to a short path, for example `C:\gigloop`.
+
+Use a plain folder. Do not unzip it into `Program Files`, because Windows blocks writes
+there without admin rights.
+
+### 3. Run the setup
+
+1. Open the folder and double-click **setup.bat**. A black window opens. Leave it open.
+2. Your browser opens `http://127.0.0.1:8765/`. If it does not, open that address yourself.
+3. Click each step in order, top to bottom. Each step shows what it did:
+   - **Check Python** — must pass before the other steps work.
+   - **Install gigloop** — makes `.venv` inside the folder. This needs network.
+   - **Write .env** — paste your bot token here. Get it from **@BotFather** in Telegram
+     (`/newbot`). Also put your numeric Telegram user ID in the allowed list. Send
+     `/start` to **@userinfobot** to get your ID.
+   - **Verify the bot** — calls Telegram and confirms the token works.
+   - **Local model** — finds Ollama and pulls the model. Install Ollama first from
+     https://ollama.com/download.
+   - **Create the database** and **Offline smoke test** — these must pass.
+4. Close the black window when the last step is green.
+
+It is safe to run any step again. That is how you repair a half-finished install.
+
+### 4. Start the agent
+
+1. Open the folder in File Explorer. Click the address bar, type `cmd`, press Enter.
+2. Turn on the virtual environment: `.venv\Scripts\activate.bat`
+3. Try it with no network and no token: `gigloop demo`
+4. Start the real bot: `gigloop serve`
+5. Leave the window open. Press **Ctrl+C** to stop it.
+
+Next time you start it, do steps 1, 2 and 4 only.
+
+### If something fails
+
+| What you see | What to do |
+|---|---|
+| `setup.bat` says Python is missing | Install Python 3.12+ and keep the PATH tick on |
+| Browser page does not open | Run `py -3 -m setup_app` in the folder, or use `py -3 -m setup_app --cli` |
+| SmartScreen says unknown publisher | Expected for an unsigned build. Click **More info**, then **Run anyway** |
+| Step fails with `pip` network error | Check the internet, then click the step again |
+| You want a clean start | Close the window, delete the `.venv` folder, run `setup.bat` again |
+
+Your token is stored only in `.env` inside the folder, and git ignores that file. Never
+put a token in the repo or in a chat message.
+
 ## Setup app (what you hand to someone else)
 
 The whole folder is the installer. It needs **Python 3.12+ and nothing else**: no pip
