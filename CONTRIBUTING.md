@@ -72,4 +72,3 @@ These are open, and a real contribution would close one:
 - Telegram send is exercised only against that fake server.
 - The Ollama and `getMe` installer steps are unverified without a token and a GPU.
 - `clarify` is unused: jobs with screening questions are skipped, not answered.
-- The landing-page Docker sandbox is specified in `gigloop/gates.py` but not run.

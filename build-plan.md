@@ -1,6 +1,6 @@
 # Build Plan — Locked Decisions
 
-Authoritative plan. Supersedes the open questions in [ai-pc-freelance-plan.md](ai-pc-freelance-plan.md) and [phone-control-plan.md](phone-control-plan.md). Date: 18 Nov 2026.
+Authoritative plan. Date: 18 Nov 2026.
 
 > **Model picks and proposal strategy corrected in [product-plan.md](product-plan.md)** after measured data contradicted this doc's first draft. Read both: this is the build order, that is what makes it win.
 
@@ -100,7 +100,7 @@ Per your choice, the agent asks for exactly two things.
 
 Everything between the gates is autonomous: searching, reading, drafting, building, verifying, committing locally.
 
-Implementation rules (from [phone-control-plan.md](phone-control-plan.md) §4): Telegram inline-keyboard buttons; persisted pending action referenced by a short ID (`callback_data` is capped at 64 bytes); approval bound to a **content hash** so an edited draft voids the approval; at-most-once execution; verify the callback's user ID against `TELEGRAM_ALLOWED_USERS`; deny by default on timeout.
+Implementation rules: Telegram inline-keyboard buttons; persisted pending action referenced by a short ID (`callback_data` is capped at 64 bytes); approval bound to a **content hash** so an edited draft voids the approval; at-most-once execution; verify the callback's user ID against `TELEGRAM_ALLOWED_USERS`; deny by default on timeout.
 
 ---
 

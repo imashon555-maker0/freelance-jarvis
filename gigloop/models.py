@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 WEB = "web"
 DATA = "data"
 WRITING = "writing"
-LINES = (WEB, DATA, WRITING)
 
 
 @dataclass(frozen=True)

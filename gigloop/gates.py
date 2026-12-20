@@ -174,25 +174,3 @@ def check_data_cleanup(
         checks.append(Check("script writes output", writes, "script does not appear to write"))
 
     return GateResult(tuple(checks))
-
-
-def docker_build_command(repo_dir: Path) -> list[str]:
-    """The sandboxed build we will run once Docker is wired up.
-
-    Kept as data so it is reviewable, and so nothing here silently executes.
-    """
-    return [
-        "docker",
-        "run",
-        "--rm",
-        "--network",
-        "none",
-        "-v",
-        f"{repo_dir.resolve()}:/work",
-        "-w",
-        "/work",
-        "node:22-slim",
-        "sh",
-        "-lc",
-        "npm ci && npm run build",
-    ]

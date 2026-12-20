@@ -28,13 +28,6 @@ class ModelClient(Protocol):
     def draft(self, job: Job, profile: Profile) -> ProposalDraft: ...
 
 
-def _first_sentence(text: str, limit: int = 220) -> str:
-    cleaned = re.sub(r"\s+", " ", text).strip()
-    match = re.split(r"(?<=[.!?])\s", cleaned)
-    sentence = match[0] if match else cleaned
-    return sentence[:limit].rstrip(" .")
-
-
 def _risk_from_brief(job: Job) -> str:
     """Pick a real sentence from the brief, preferably one naming a constraint."""
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s", re.sub(r"\s+", " ", job.description))]

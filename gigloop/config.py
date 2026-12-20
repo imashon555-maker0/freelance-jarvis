@@ -44,14 +44,6 @@ def _time(name: str, default: time) -> time:
     return _parse_time(raw) if raw else default
 
 
-def _times(name: str, default: tuple[time, ...]) -> tuple[time, ...]:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    parsed = tuple(_parse_time(part) for part in raw.split(",") if part.strip())
-    return parsed or default
-
-
 def _user_ids(name: str) -> frozenset[int]:
     raw = os.environ.get(name, "").strip()
     if not raw:
@@ -80,8 +72,6 @@ class Settings:
 
     ollama_base_url: str = "http://127.0.0.1:11434/v1"
     model_main: str = "qwen3.5:9b"
-    model_vision: str = "qwen3-vl:4b"
-    max_context_tokens: int = 8000
 
     rate_floor_hourly: float = 30.0
     rate_floor_fixed: float = 150.0
@@ -94,7 +84,6 @@ class Settings:
 
     quiet_start: time = time(23, 0)
     quiet_end: time = time(7, 0)
-    sweep_times: tuple[time, ...] = (time(8, 30), time(18, 30))
 
     # Seconds between background sweeps; 0 turns the loop off. Reply rate is +78% inside
     # 3-4 minutes, so a sweep a minute is what keeps us inside that window.
@@ -110,8 +99,6 @@ class Settings:
             allowed_user_ids=_user_ids("TELEGRAM_ALLOWED_USER_IDS"),
             ollama_base_url=_str("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1"),
             model_main=_str("MODEL_MAIN", "qwen3.5:9b"),
-            model_vision=_str("MODEL_VISION", "qwen3-vl:4b"),
-            max_context_tokens=_int("MAX_CONTEXT_TOKENS", 8000),
             rate_floor_hourly=_float("RATE_FLOOR_HOURLY", 30.0),
             rate_floor_fixed=_float("RATE_FLOOR_FIXED", 150.0),
             score_threshold=_float("SCORE_THRESHOLD", 4.0),
@@ -120,7 +107,6 @@ class Settings:
             upwork_token_path=Path(_str("UPWORK_TOKEN_PATH", "data/upwork_tokens.json")),
             quiet_start=_time("QUIET_START", time(23, 0)),
             quiet_end=_time("QUIET_END", time(7, 0)),
-            sweep_times=_times("SWEEP_TIMES", (time(8, 30), time(18, 30))),
             poll_interval_seconds=_int("POLL_INTERVAL_SECONDS", 75),
         )
 

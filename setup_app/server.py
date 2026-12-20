@@ -11,7 +11,6 @@ from __future__ import annotations
 import hmac
 import json
 import secrets
-import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -132,9 +131,6 @@ def make_handler(
                 if route == "/api/state":
                     self._json(session.state(since=self._since()))
                     return
-                if route == "/api/health":
-                    self._json({"ok": True})
-                    return
 
             self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
@@ -206,9 +202,3 @@ def make_server(
     server = ThreadingHTTPServer((host, port), make_handler(session, token, allowed))
     server.daemon_threads = True
     return server
-
-
-def serve_in_background(server: ThreadingHTTPServer) -> threading.Thread:
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return thread

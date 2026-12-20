@@ -86,7 +86,7 @@ def _authorised(settings: Settings, update) -> bool:  # type: ignore[no-untyped-
     return settings.is_authorised(int(user.id))
 
 
-def build_application(settings: Settings, db: Database, gate: ApprovalGate, chat_id: int):
+def build_application(settings: Settings, db: Database, gate: ApprovalGate):
     from telegram import Update
     from telegram.ext import (
         Application,

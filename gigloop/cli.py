@@ -184,7 +184,7 @@ def cmd_serve(_args: argparse.Namespace) -> int:
             "Run `gigloop upwork login` first."
         )
 
-    application = build_application(settings, db, gate, chat_id=0)
+    application = build_application(settings, db, gate)
 
     def sweep(chat_id_for_notify: int):
         result = run_sweep(

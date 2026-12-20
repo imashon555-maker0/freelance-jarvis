@@ -277,7 +277,6 @@ MIT — see [LICENSE](LICENSE).
 - **No live Upwork call has been made.** The client is complete and tested against a fake
   server that speaks the same protocol; the only missing ingredient is your OAuth login,
   which needs a browser on your machine.
-- The Docker sandbox for building landing pages is specified in `gates.py` but not run.
 - The Telegram button now submits for real (`create` → `confirm_draft`), but only
   against the fake server; no live tap has been made. `clarify` is still unused, so jobs
   with screening questions are skipped rather than answered.
