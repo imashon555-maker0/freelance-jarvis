@@ -224,6 +224,11 @@ date at all. Reply rate is +78% inside 3–4 minutes, so that mode is what the p
 - **Two-step writes.** `manage_proposals create` returns a preview and a `draft_id`;
 nothing is submitted until `confirm_draft`. That mirrors our gate exactly, so there is no
 way for this code to submit a proposal it did not show you first.
+- **Screening questions.** Search rows do not carry them, so each job that passes the
+  score is read with `find_jobs action=get` before drafting. The local model drafts one
+  answer per question from your profile, the approval message shows every question with
+  its answer, and `create` sends them as `answers`. If the model cannot answer every
+  question, the job is skipped and nothing is queued.
 
 One tap on `✅ Send` in Telegram is the whole submission: it calls
 `manage_proposals create`, stores the returned `draft_id` on the pending action, then
@@ -278,6 +283,7 @@ MIT — see [LICENSE](LICENSE).
   server that speaks the same protocol; the only missing ingredient is your OAuth login,
   which needs a browser on your machine.
 - The Telegram button now submits for real (`create` → `confirm_draft`), but only
-  against the fake server; no live tap has been made. `clarify` is still unused, so jobs
-  with screening questions are skipped rather than answered.
+  against the fake server; no live tap has been made. Screening questions are drafted
+  from your profile and shown with the proposal for approval, but no live Upwork
+  screening question has been read or answered yet.
 - GUI control is deliberately absent.

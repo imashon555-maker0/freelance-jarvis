@@ -63,6 +63,23 @@ def bid_amount(job: Job, rate_floor_hourly: float) -> float:
     return float(round(job.budget_mid))
 
 
+def screening_answers(payload: dict[str, object]) -> list[dict[str, str]] | None:
+    """The approved question/answer pairs in the shape `manage_proposals create` wants.
+
+    Upwork requires `answers` at preview time when a job has screening questions. A
+    missing or partial set is refused here, never patched up.
+    """
+    questions = payload.get("screening_questions")
+    if not questions:
+        return None
+    answers = payload.get("screening_answers")
+    if not isinstance(questions, list) or not isinstance(answers, list):
+        raise SubmitError("gate", "screening questions have no approved answers")
+    if len(questions) != len(answers) or not all(str(a).strip() for a in answers):
+        raise SubmitError("gate", "screening questions have no approved answers")
+    return [{"question": str(q), "answer": str(a)} for q, a in zip(questions, answers)]
+
+
 def submit_action(*, client: ProposalClient, action: PendingAction, db: Database) -> Receipt:
     """Submit one approved proposal. Raises `SubmitError` at the stage that failed."""
     if action.kind != "proposal":
@@ -80,11 +97,13 @@ def submit_action(*, client: ProposalClient, action: PendingAction, db: Database
             raise SubmitError(
                 "gate", "no charged_amount was stored for this action; re-queue it"
             )
+        answers = screening_answers(payload)
         try:
             preview = client.preview_proposal(
                 job_id=action.job_id,
                 cover_letter=action.render,
                 charged_amount=float(amount),
+                answers=answers,
             )
         except Exception as exc:  # surface the reason to the human
             raise SubmitError("preview", str(exc)) from exc

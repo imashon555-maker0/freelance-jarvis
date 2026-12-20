@@ -74,6 +74,11 @@ def test_one_tap_previews_then_confirms(signed_in, tmp_path: Path) -> None:
     assert submitted["job_reference"] == action.job_id
     assert submitted["cover_letter"] == action.render
     assert submitted["charged_amount"] == 375.0  # midpoint of the 300-450 fixed budget
+    assert [a["question"] for a in submitted["answers"]] == [
+        "How many years of experience do you have with Figma?",
+        "When can you start?",
+    ]
+    assert all(a["answer"].strip() for a in submitted["answers"])
 
     # The gate is what makes a double tap harmless: the second approve never gets through.
     again = gate.approve(action.id, action.content_hash)
@@ -308,6 +313,77 @@ def test_the_approval_message_shows_the_bid_so_the_hash_covers_it(tmp_path: Path
     assert "Not sent" in message
     assert sent == []
     assert db.get_pending(action.id).status == "pending"
+
+
+def test_screening_answers_are_shown_and_bound_to_the_tap(signed_in, tmp_path: Path) -> None:
+    _fake, client = signed_in
+    db, gate, action = _queue_one(client, tmp_path)
+    shown = announce_text(action)
+    assert "Screening questions" in shown
+    assert "Q1: How many years of experience do you have with Figma?" in shown
+    assert "A1: " in shown
+    assert "A2: " in shown
+    mark_shown(db, [action])
+
+    # The message the human saw had the drafted answers. Changed answers void the tap.
+    db.update_payload(action.id, {"screening_answers": ["invented answer", "now"]})
+    changed = db.get_pending(action.id)
+    assert changed is not None
+    sent: list[object] = []
+    message = handle_approval(
+        action=changed, gate=gate, db=db, sender=sent.append, user_id=42, shown_text=shown
+    )
+
+    assert "Not sent" in message
+    assert sent == []
+    assert db.get_pending(action.id).status == "pending"
+
+
+def test_submit_refuses_when_screening_questions_have_no_answers(tmp_path: Path) -> None:
+    db = Database(tmp_path / "gigloop.db")
+    gate = ApprovalGate(db)
+    action = gate.propose(
+        kind="proposal",
+        job_id="j9",
+        chat_id=42,
+        payload={
+            "charged_amount": 200.0,
+            "screening_questions": ["Why me?"],
+            "screening_answers": [],
+        },
+        render="hello",
+    )
+    assert gate.approve(action.id, action.content_hash).ok
+    with pytest.raises(SubmitError) as failure:
+        submit_action(client=object(), action=db.get_pending(action.id), db=db)
+    assert failure.value.stage == "gate"
+
+
+def test_a_job_is_skipped_when_its_questions_cannot_be_answered(
+    signed_in, tmp_path: Path
+) -> None:
+    _fake, client = signed_in
+    db = Database(tmp_path / "gigloop.db")
+    gate = ApprovalGate(db)
+
+    class MuteAnswers(FakeModel):
+        def answer(self, job, profile):
+            return ()
+
+    result = run_sweep(
+        source=UpworkJobSource(client),
+        db=db,
+        gate=gate,
+        model=MuteAnswers(),
+        profile=DEFAULT_PROFILE,
+        settings=Settings(),
+        chat_id=42,
+    )
+
+    assert result.queued == []
+    assert result.blocked_by_questions == 1
+    row = db.conn.execute("SELECT result FROM outcomes WHERE kind = 'questions'").fetchone()
+    assert row["result"] == "blocked_by_questions"
 
 
 def test_bid_amount() -> None:

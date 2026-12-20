@@ -24,6 +24,7 @@ row with `applied: true` means this account already applied — never apply agai
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -66,6 +67,45 @@ def _num(record: dict[str, Any], *keys: str, default: float = 0.0) -> float:
     return default
 
 
+def screening_questions_from(record: dict[str, Any]) -> tuple[str, ...]:
+    """Question texts a job record carries, from whichever key the server uses.
+
+    Search rows do not include these; `find_jobs action=get` does. Items can be plain
+    strings or objects with the text under `question`, `text`, `title` or `prompt`.
+    """
+    content = record.get("content")
+    sources: list[Any] = [
+        record.get("screening_questions"),
+        record.get("screeningQuestions"),
+        record.get("questions"),
+    ]
+    if isinstance(content, dict):
+        sources.append(content.get("screening_questions"))
+        sources.append(content.get("screeningQuestions"))
+    for raw in sources:
+        if not isinstance(raw, list):
+            continue
+        questions: list[str] = []
+        for item in raw:
+            if isinstance(item, str):
+                text = item
+            elif isinstance(item, dict):
+                text = ""
+                for key in ("question", "text", "title", "prompt", "label"):
+                    value = item.get(key)
+                    if isinstance(value, str) and value.strip():
+                        text = value
+                        break
+            else:
+                text = ""
+            text = " ".join(str(text).split())
+            if text:
+                questions.append(text)
+        if questions:
+            return tuple(questions)
+    return ()
+
+
 def job_from_upwork_record(record: dict[str, Any]) -> Job:
     """Map one Upwork MCP job record into our `Job`."""
     client = record.get("client") or {}
@@ -75,6 +115,10 @@ def job_from_upwork_record(record: dict[str, Any]) -> Job:
     budget = record.get("budget") or {}
     if not isinstance(budget, dict):
         budget = {}
+
+    content = record.get("content")
+    if not isinstance(content, dict):
+        content = {}
 
     posted = (
         record.get("created_date")
@@ -89,9 +133,13 @@ def job_from_upwork_record(record: dict[str, Any]) -> Job:
 
     job = Job(
         id=str(record.get("id") or record.get("job_id") or record.get("ciphertext") or "unknown"),
-        title=str(record.get("title") or record.get("name") or ""),
+        title=str(record.get("title") or record.get("name") or content.get("title") or ""),
         description=str(
-            record.get("description") or record.get("snippet") or record.get("shortDescription") or ""
+            record.get("description")
+            or record.get("snippet")
+            or record.get("shortDescription")
+            or content.get("description")
+            or ""
         ),
         line=str(record.get("line") or ""),
         budget_type="hourly" if budget_type.startswith("hour") else "fixed",
@@ -107,6 +155,7 @@ def job_from_upwork_record(record: dict[str, Any]) -> Job:
         ),
         skills=tuple(str(s) for s in (record.get("skills") or ())),
         url=str(record.get("url") or ""),
+        screening_questions=screening_questions_from(record),
     )
 
     line = job.line if job.line in (WEB, DATA, WRITING) else detect_line(job)
@@ -292,3 +341,11 @@ class UpworkJobSource(JobSource):
                 continue
             jobs.append(job_from_upwork_record(record))
         return jobs
+
+    def detail(self, job: Job) -> Job:
+        """Read one job's full record. Search rows omit screening questions."""
+        record = self.client.get_job(job.id)
+        questions = screening_questions_from(record) if record else ()
+        if not questions:
+            return job
+        return replace(job, screening_questions=questions)

@@ -33,6 +33,10 @@ JOBS: list[dict[str, Any]] = [
         "skills": ["HTML", "CSS", "Figma"],
         "url": "https://www.upwork.com/jobs/~01234567890123456789",
         "applied": False,
+        "screening_questions": [
+            "How many years of experience do you have with Figma?",
+            "When can you start?",
+        ],
     },
     {
         "id": "99999999999999999999",
@@ -287,7 +291,9 @@ class FakeMcpServer:
             params = args.get("params") or {}
             rows = []
             for index, job in enumerate(JOBS):
-                rows.append({**job, "created_date": minutes_ago(3 + index * 10)})
+                # Search rows carry no screening questions; only `get` does.
+                row = {k: v for k, v in job.items() if k != "screening_questions"}
+                rows.append({**row, "created_date": minutes_ago(3 + index * 10)})
             return {"jobs": rows, "params_echo": params}
 
         if name == "manage_proposals":

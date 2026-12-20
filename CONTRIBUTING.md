@@ -71,4 +71,5 @@ These are open, and a real contribution would close one:
   fake server that speaks the same protocol.
 - Telegram send is exercised only against that fake server.
 - The Ollama and `getMe` installer steps are unverified without a token and a GPU.
-- `clarify` is unused: jobs with screening questions are skipped, not answered.
+- Screening questions are drafted from the profile and shown with the proposal for
+  approval. No live Upwork screening question has been read or answered yet.

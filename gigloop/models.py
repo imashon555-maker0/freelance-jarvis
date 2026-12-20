@@ -49,6 +49,7 @@ class Job:
     client_payment_verified: bool = True
     skills: tuple[str, ...] = ()
     url: str = ""
+    screening_questions: tuple[str, ...] = ()
 
     @property
     def text(self) -> str:

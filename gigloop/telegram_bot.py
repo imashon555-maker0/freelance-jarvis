@@ -238,12 +238,28 @@ class PollConfig:
     interval_seconds: float = 75.0
 
 
+def _screening_block(payload: dict[str, object]) -> str:
+    """The client's screening questions with the drafted answers, as shown to the human."""
+    questions = payload.get("screening_questions")
+    answers = payload.get("screening_answers")
+    if not isinstance(questions, list) or not questions:
+        return ""
+    lines = ["Screening questions"]
+    for index, question in enumerate(questions):
+        answer = ""
+        if isinstance(answers, list) and index < len(answers):
+            answer = str(answers[index])
+        lines.append(f"Q{index + 1}: {question}")
+        lines.append(f"A{index + 1}: {answer}")
+    return "\n".join(lines)
+
+
 def announce_text(action: PendingAction) -> str:
     """The exact message a queued action is shown in. Pure, so its hash is stable.
 
-    Everything the submission spends is in this text: the draft, the bid and the
-    budget. The tap is checked against this message, so the human can approve only
-    a bid they have seen.
+    Everything the submission spends is in this text: the draft, the bid, the budget,
+    and any screening questions with their answers. The tap is checked against this
+    message, so the human can approve only what they have seen.
     """
     title = str(action.payload.get("title") or action.job_id)
     url = str(action.payload.get("url") or "")
@@ -258,7 +274,9 @@ def announce_text(action: PendingAction) -> str:
         if budget:
             money += f" (budget: {budget})"
         header = f"{header}\n{money}"
-    return f"{header}\n\n{action.render}"
+    screening = _screening_block(action.payload)
+    body = f"{screening}\n\n{action.render}" if screening else action.render
+    return f"{header}\n\n{body}"
 
 
 def mark_shown(db: Database, queued: list[PendingAction]) -> None:

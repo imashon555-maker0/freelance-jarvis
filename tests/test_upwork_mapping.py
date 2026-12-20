@@ -118,3 +118,38 @@ def test_cover_letter_length_is_checked_before_the_network(client) -> None:
 def test_no_pending_invitation(client) -> None:
     upwork, _fake = client
     assert upwork.pending_invitation("01234567890123456789") is False
+
+
+def test_screening_questions_map_from_strings_and_objects() -> None:
+    strings = job_from_upwork_record(
+        {
+            "id": "1",
+            "title": "t",
+            "screening_questions": ["Why this job?", " When can you start? "],
+        }
+    )
+    assert strings.screening_questions == ("Why this job?", "When can you start?")
+
+    objects = job_from_upwork_record(
+        {
+            "id": "2",
+            "title": "t",
+            "screening_questions": [{"question": "Years?"}, {"text": "Start date?"}],
+        }
+    )
+    assert objects.screening_questions == ("Years?", "Start date?")
+
+
+def test_job_source_reads_screening_questions_from_the_detail_call(client) -> None:
+    upwork, fake = client
+    source = UpworkJobSource(upwork)
+    job = source.fetch(limit=10)[0]
+    assert job.screening_questions == ()  # search rows do not carry them
+
+    detailed = source.detail(job)
+    assert detailed.screening_questions == (
+        "How many years of experience do you have with Figma?",
+        "When can you start?",
+    )
+    assert detailed.title == job.title
+    assert fake.drafts == {}

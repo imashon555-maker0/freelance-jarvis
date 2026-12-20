@@ -35,6 +35,8 @@ class SweepResult:
     below_threshold: int = 0
     drafted: int = 0
     blocked_by_lint: int = 0
+    detail_failed: int = 0
+    blocked_by_questions: int = 0
     queued: list[PendingAction] = field(default_factory=list)
     candidates: list[Candidate] = field(default_factory=list)
 
@@ -42,8 +44,24 @@ class SweepResult:
         return (
             f"fetched {self.fetched} · new {self.new} · rejected {self.rejected} · "
             f"below threshold {self.below_threshold} · drafted {self.drafted} · "
-            f"blocked by lint {self.blocked_by_lint} · queued {len(self.queued)}"
+            f"blocked by lint {self.blocked_by_lint} · detail failed {self.detail_failed} · "
+            f"blocked by questions {self.blocked_by_questions} · queued {len(self.queued)}"
         )
+
+
+def _with_details(source: JobSource, job: Job) -> Job | None:
+    """Ask the source for the full record (screening questions) when it can.
+
+    Returns None when the read fails, so one unreadable job is skipped and the sweep
+    continues.
+    """
+    fetch = getattr(source, "detail", None)
+    if fetch is None:
+        return job
+    try:
+        return fetch(job)
+    except Exception:  # noqa: BLE001 - one unreadable job is skipped, not fatal
+        return None
 
 
 def run_sweep(
@@ -81,6 +99,17 @@ def run_sweep(
             result.candidates.append(candidate)
             continue
 
+        # Full records carry the screening questions; search rows do not. Only jobs
+        # worth a Connect pay for this read.
+        detailed = _with_details(source, job)
+        if detailed is None:
+            result.detail_failed += 1
+            db.record(job.id, "detail", "failed", "could not read the full job record")
+            result.candidates.append(candidate)
+            continue
+        job = detailed
+        candidate.job = job
+
         draft = model.draft(job, profile)
         body = render(draft, profile, job)
 
@@ -100,6 +129,22 @@ def run_sweep(
             result.candidates.append(candidate)
             continue
 
+        questions = job.screening_questions
+        answers: tuple[str, ...] = ()
+        if questions:
+            answers = tuple(str(item).strip() for item in model.answer(job, profile))
+            if len(answers) != len(questions) or not all(answers):
+                # No answers, or partial ones: skip the job rather than guess.
+                result.blocked_by_questions += 1
+                db.record(
+                    job.id,
+                    "questions",
+                    "blocked_by_questions",
+                    "no complete answers from the model",
+                )
+                result.candidates.append(candidate)
+                continue
+
         action = gate.propose(
             kind="proposal",
             job_id=job.id,
@@ -114,6 +159,8 @@ def run_sweep(
                 # the number the human approved identical to the number we submit.
                 "charged_amount": bid_amount(job, settings.rate_floor_hourly),
                 "body": body,
+                "screening_questions": list(questions),
+                "screening_answers": list(answers),
             },
             render=body,
         )

@@ -24,8 +24,18 @@ SYSTEM_PROMPT = """You write short freelance proposals. Rules, all mandatory:
 Return JSON only, with keys: mirror_line, risk_quote, plan_steps (array of 3 strings), close_line."""
 
 
+ANSWER_PROMPT = """You answer a client's screening questions on a freelance proposal.
+Answer each question in one or two short sentences, in the same order.
+Use only facts from the profile you are given. Never invent years of experience, a
+location, availability or a client name. If the profile does not say it, say what you
+can do instead, honestly.
+Return JSON only, with the key "answers": an array of strings, one per question."""
+
+
 class ModelClient(Protocol):
     def draft(self, job: Job, profile: Profile) -> ProposalDraft: ...
+
+    def answer(self, job: Job, profile: Profile) -> tuple[str, ...]: ...
 
 
 def _risk_from_brief(job: Job) -> str:
@@ -92,6 +102,34 @@ class OllamaClient:
             line=job.line,
         )
 
+    def answer(self, job: Job, profile: Profile) -> tuple[str, ...]:
+        if not job.screening_questions:
+            return ()
+        user = json.dumps(
+            {
+                "job_title": job.title,
+                "job_brief": job.description[:2000],
+                "questions": list(job.screening_questions),
+                "profile": {
+                    "name": profile.name,
+                    "headline": profile.headline,
+                    "skills": list(profile.skills),
+                    "samples": [
+                        {"label": s.label, "outcome": s.outcome, "url": s.url}
+                        for s in profile.samples
+                    ],
+                    "wedge": profile.wedges.get(job.line, ""),
+                },
+            },
+            indent=2,
+        )
+        raw = self._chat(ANSWER_PROMPT, user)
+        data = json.loads(raw)
+        answers = data.get("answers")
+        if not isinstance(answers, list):
+            return ()
+        return tuple(str(item).strip() for item in answers)
+
 
 def _default_steps(job: Job) -> tuple[str, ...]:
     if job.line == DATA:
@@ -146,6 +184,14 @@ class FakeModel:
             plan_steps=plan,
             close_line=close,
             line=job.line,
+        )
+
+    def answer(self, job: Job, profile: Profile) -> tuple[str, ...]:
+        wedge = profile.wedges.get(job.line, "a narrow, checkable scope")
+        return tuple(
+            f"My approach: {wedge}. I keep to what the brief asks for and confirm anything "
+            "I am unsure about before I start."
+            for _ in job.screening_questions
         )
 
 
