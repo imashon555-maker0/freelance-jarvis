@@ -53,6 +53,35 @@ jobs:
           $envText = Get-Content (Join-Path $root ".env") -Raw
           if ($envText -notmatch "TELEGRAM_ALLOWED_USER_IDS=123456789") { throw ".env was overwritten" }
 
+      - name: Check .env is readable only by the current user
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "gigloop-smoke"
+          $envFile = Join-Path $root ".env"
+          $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $acl = Get-Acl -LiteralPath $envFile
+          $rules = @($acl.Access)
+          if ($rules.Count -eq 0) { throw ".env has no access rules" }
+
+          $bad = @($rules | Where-Object {
+            $sid = $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+            ($sid -ne $me) -or $_.IsInherited
+          })
+          if ($bad.Count -gt 0) {
+            $detail = ($bad | ForEach-Object {
+              "$($_.IdentityReference) $($_.FileSystemRights) inherited=$($_.IsInherited)"
+            }) -join "; "
+            throw ".env grants access to another account or inherits rules: $detail"
+          }
+          Write-Host ".env rules: $($rules.Count), all for $me, none inherited"
+
+          # The owner must still be able to read the file, or the lock is wrong too.
+          $mine = @($rules | Where-Object {
+            $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq $me -and
+            ($_.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::ReadData)
+          })
+          if ($mine.Count -eq 0) { throw ".env has no read rule for the current user" }
+
       - name: Upload GigloopSetup.exe
         uses: actions/upload-artifact@v4
         with:
