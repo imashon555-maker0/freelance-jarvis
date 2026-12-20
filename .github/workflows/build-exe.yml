@@ -1,0 +1,60 @@
+name: Build Windows installer
+
+# Builds dist/GigloopSetup.exe on a real Windows machine, runs it through a full
+# install, and uploads the file. PyInstaller cannot cross-compile, so this job is
+# the only place the .exe is built and run.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: python -m pip install pyinstaller
+
+      - name: Build GigloopSetup.exe
+        run: python build_exe.py
+
+      - name: Run the installer on Windows
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "gigloop-smoke"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          # A settings file with one allowed user ID, so the env step can pass
+          # without a real Telegram token (the token step is optional and skips).
+          Set-Content -Path (Join-Path $root ".env") -Value "TELEGRAM_ALLOWED_USER_IDS=123456789" -Encoding ascii
+
+          & .\dist\GigloopSetup.exe --cli --yes --root $root
+          if ($LASTEXITCODE -ne 0) { throw "GigloopSetup.exe exited with $LASTEXITCODE" }
+
+          $checks = @(
+            "gigloop\cli.py",
+            "setup_app\static\index.html",
+            ".env",
+            ".venv\Scripts\python.exe",
+            ".venv\Scripts\gigloop.exe",
+            "gigloop.db"
+          )
+          foreach ($item in $checks) {
+            if (-not (Test-Path (Join-Path $root $item))) { throw "missing after install: $item" }
+          }
+          # The installer must never overwrite the user's own .env.
+          $envText = Get-Content (Join-Path $root ".env") -Raw
+          if ($envText -notmatch "TELEGRAM_ALLOWED_USER_IDS=123456789") { throw ".env was overwritten" }
+
+      - name: Upload GigloopSetup.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: GigloopSetup-windows
+          path: dist/GigloopSetup.exe

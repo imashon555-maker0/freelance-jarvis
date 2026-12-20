@@ -162,6 +162,12 @@ PyInstaller does not cross-compile: build the `.exe` on Windows. The resulting f
 unsigned, so Windows SmartScreen will ask about an unknown publisher — that is expected
 for a build you made yourself.
 
+GitHub builds it for you on a real Windows machine: the workflow
+`.github/workflows/build-exe.yml` runs on every push and pull request, builds
+`GigloopSetup.exe`, runs it through a full install, and uploads the file. To get it,
+open the **Actions** tab, pick the latest **Build Windows installer** run, and download
+the **GigloopSetup-windows** artifact.
+
 ## Quick start
 
 ```bash
