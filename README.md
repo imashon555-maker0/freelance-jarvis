@@ -124,8 +124,8 @@ Details that matter when you share it:
 - **Every step is safe to re-run.** That is how someone fixes a half-finished install.
 - **It is honest.** A step that cannot check something says *skipped* or *warning*;
   nothing reports success it did not observe.
-- **The token never comes back.** It is written to `.env` (mode 0600, gitignored) and the
-  page only ever learns whether one is set, never its value.
+- **The token never comes back.** It is written to `.env` (gitignored, readable only by
+  your user account) and the page only ever learns whether one is set, never its value.
 - **Loopback only by default**, because that page accepts a secret. `--host 0.0.0.0`
   exists for containers and says loudly what it costs.
 - **No terminal needed**: `python -m setup_app --cli` does the same steps in the terminal
@@ -223,8 +223,8 @@ by itself, because a confirm that timed out may already have landed. If the proc
 between the preview and the confirm, the retry confirms the draft it already has instead
 of previewing a second one.
 
-Tokens live in `data/upwork_tokens.json`, mode 0600, refreshed automatically before
-expiry. Never put a token in `.env` or in the repo.
+Tokens live in `data/upwork_tokens.json`, readable only by your user account, refreshed
+automatically before expiry. Never put a token in `.env` or in the repo.
 
 To verify the whole client without credentials:
 

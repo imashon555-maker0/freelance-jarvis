@@ -88,6 +88,22 @@ def test_provider_returns_none_without_tokens(tmp_path: Path) -> None:
     assert provider() is None
 
 
+def test_token_windows_lock_uses_only_the_current_user_sid(tmp_path: Path) -> None:
+    from gigloop.mcp import oauth
+
+    line = '"PC\\alice","S-1-5-21-1-2-3-1001"\r\n'
+    assert oauth._parse_whoami_sid(line) == "S-1-5-21-1-2-3-1001"
+    assert oauth._parse_whoami_sid("ERROR: no user\n") is None
+    argv = oauth._lock_argv(tmp_path / "upwork_tokens.json", "S-1-5-21-1-2-3-1001")
+    assert argv == [
+        "icacls",
+        str(tmp_path / "upwork_tokens.json"),
+        "/inheritance:r",
+        "/grant:r",
+        "*S-1-5-21-1-2-3-1001:(F)",
+    ]
+
+
 @pytest.fixture()
 def server_and_urls():
     with FakeMcpServer() as fake:

@@ -50,6 +50,23 @@ def test_env_file_is_owner_only(tmp_path):
     assert env.stat().st_mode & 0o077 == 0
 
 
+def test_env_windows_lock_uses_only_the_current_user_sid(tmp_path):
+    from setup_app import envfile
+
+    line = '"PC\\alice","S-1-5-21-1-2-3-1001"\r\n'
+    assert envfile._parse_whoami_sid(line) == "S-1-5-21-1-2-3-1001"
+    assert envfile._parse_whoami_sid("ERROR: no user\n") is None
+    assert envfile._parse_whoami_sid("") is None
+    argv = envfile._lock_argv(tmp_path / ".env", "S-1-5-21-1-2-3-1001")
+    assert argv == [
+        "icacls",
+        str(tmp_path / ".env"),
+        "/inheritance:r",
+        "/grant:r",
+        "*S-1-5-21-1-2-3-1001:(F)",
+    ]
+
+
 # --- probes ----------------------------------------------------------------
 def test_python_gate_is_312():
     assert checks.python_ok((3, 12))

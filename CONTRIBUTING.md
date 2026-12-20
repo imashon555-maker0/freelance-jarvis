@@ -43,9 +43,9 @@ Write a test for a bug before you fix it, and add the shape of a failed eval run
   project does not exist yet, so it cannot import `httpx`, `dotenv` or anything
   else outside the standard library. Dependency work happens inside the `.venv` it
   creates.
-- **Secrets never reach the page or the repo.** `.env` is mode 0600 and gitignored;
-  the wizard reports only whether a token is set. Never paste a token into an issue
-  or a test.
+- **Secrets never reach the page or the repo.** `.env` and `data/upwork_tokens.json`
+  are readable only by their owner account and gitignored; the wizard reports only
+  whether a token is set. Never paste a token into an issue or a test.
 - **Local models only.** No hosted inference, in code or in defaults.
 
 ## Pull requests
