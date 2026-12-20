@@ -22,8 +22,9 @@ This README is how the code works.
 
 ## Why the gate is built the way it is
 
-- **Content hash.** The approval is bound to the exact text you were shown. Edit the
-  draft afterwards and the approval is void.
+- **Content hash.** The approval is bound to the exact text you were shown, and that
+  text includes the bid and the budget. Edit the draft or the bid afterwards and the
+  approval is void.
 - **At-most-once.** Approval is a conditional `UPDATE ... WHERE status='pending'`, so a
   double tap or a crash mid-send cannot send twice.
 - **TTL.** Pending approvals expire (default 60 min) and a stale tap is refused.
@@ -156,7 +157,11 @@ project baked inside it. The other person double-clicks it and gets the same wiz
 - It still needs **Python 3.12+ on that machine** to build the virtual environment — the
   "Check Python" step finds it with `py -3.x` / `python3` and says exactly what to install
   if it cannot. And it needs network once, for `pip install`.
-- Scripted use still works: `GigloopSetup.exe --cli --yes --root C:\gigloop`.
+- Scripted use still works once `.env` is in place: put `TELEGRAM_ALLOWED_USER_IDS=`
+  (with your numeric ID) in `<root>\.env`, then run
+  `GigloopSetup.exe --cli --yes --root C:\gigloop`. Without an allowed ID the
+  `Write .env` step is a warning and the command exits 1, because `gigloop serve`
+  refuses to start while nobody is authorised.
 
 PyInstaller does not cross-compile: build the `.exe` on Windows. The resulting file is
 unsigned, so Windows SmartScreen will ask about an unknown publisher — that is expected
@@ -188,9 +193,10 @@ the real linter, the real approval gate and the real evals against fixture data.
 exists, and fixture jobs with no submitter when it does not — so an approval can never
 claim a fixture job was sent.
 
-While it runs, a background loop sweeps every `POLL_INTERVAL_SECONDS` (75s, `0` disables),
-skips quiet hours instead of sweeping and suppressing, and pushes each new job to you with
-its buttons. That loop is what puts a proposal in front of you inside the 3–4 minute
+While it runs and Upwork is signed in, a background loop sweeps every
+`POLL_INTERVAL_SECONDS` (75s, `0` disables), skips quiet hours instead of sweeping and
+suppressing, and pushes each new job to you with its buttons. Without Upwork tokens the
+loop is off; `/sweep` still works. That loop is what puts a proposal in front of you inside the 3–4 minute
 window where reply rate is +78%. Each tick runs on its own SQLite connection in a worker
 thread, so a slow model never freezes the buttons; a failed tick is reported once and the
 loop keeps polling.
@@ -206,6 +212,9 @@ gigloop upwork dashboard      # Connects balance, invitations, offers
 gigloop upwork search --days 1        # date-filtered recent jobs, scored
 gigloop upwork sweep --days 1 --offline   # full sweep; queues approvals, submits nothing
 ```
+
+Queued items from the CLI sweep have no Telegram buttons, so they cannot be approved
+there. Use `/sweep` in Telegram to get items you can approve.
 
 How it works, and the two details that matter:
 

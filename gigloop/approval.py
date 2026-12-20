@@ -24,7 +24,11 @@ EXPIRED = "expired"
 
 
 def content_hash(payload: dict[str, object], render: str) -> str:
-    """Hash the exact thing a human approved: the payload plus the rendered text."""
+    """Initial hash stored when an action is queued: the payload plus the rendered text.
+
+    The Telegram surfaces replace it with `text_hash(announce_text(action))` before the
+    message goes out, so a tap is checked against the text on the screen.
+    """
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256()
     digest.update(canonical.encode("utf-8"))

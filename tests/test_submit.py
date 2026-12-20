@@ -275,6 +275,41 @@ def test_the_tap_is_bound_to_the_message_that_was_sent(tmp_path: Path) -> None:
     assert db.get_pending(action.id).status == "approved"
 
 
+def test_the_approval_message_shows_the_bid_so_the_hash_covers_it(tmp_path: Path) -> None:
+    db = Database(tmp_path / "gigloop.db")
+    gate = ApprovalGate(db)
+    payload = {
+        "title": "A job",
+        "url": "https://example.test/job",
+        "score": 4.5,
+        "budget": "fixed 300-450",
+        "charged_amount": 375.0,
+        "body": "hello",
+    }
+    action = gate.propose(
+        kind="proposal", job_id="j8", chat_id=11, payload=payload, render="hello"
+    )
+
+    text = announce_text(action)
+    assert "Bid: $375 (budget: fixed 300-450)" in text
+
+    # The message the human saw showed $375. If the stored bid changes afterwards, the
+    # action no longer renders that message, so the tap is refused.
+    mark_shown(db, [action])
+    db.update_payload(action.id, {"charged_amount": 900.0})
+    raised = db.get_pending(action.id)
+    assert raised is not None
+    sent: list[object] = []
+
+    message = handle_approval(
+        action=raised, gate=gate, db=db, sender=sent.append, user_id=11, shown_text=text
+    )
+
+    assert "Not sent" in message
+    assert sent == []
+    assert db.get_pending(action.id).status == "pending"
+
+
 def test_bid_amount() -> None:
     def job(**kwargs) -> Job:
         base = {

@@ -57,7 +57,7 @@ def _user_ids(name: str) -> frozenset[int]:
     if not raw:
         return frozenset()
     ids: list[int] = []
-    for part in raw.split(","):
+    for part in raw.replace(";", ",").split(","):
         part = part.strip()
         if not part:
             continue

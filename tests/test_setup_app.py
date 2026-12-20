@@ -44,6 +44,18 @@ def test_write_env_appends_missing_keys_once(tmp_path):
     assert env.read_text(encoding="utf-8").count("MODEL_MAIN") == 1
 
 
+def test_write_env_strips_a_utf8_bom(tmp_path):
+    env = tmp_path / ".env"
+    env.write_bytes("\ufeffTELEGRAM_ALLOWED_USER_IDS=42\n".encode("utf-8"))
+
+    write_env(env, {"TELEGRAM_ALLOWED_USER_IDS": "99"})
+
+    text = env.read_text(encoding="utf-8")
+    assert "\ufeff" not in text
+    assert text.count("TELEGRAM_ALLOWED_USER_IDS") == 1
+    assert parse_env(text) == {"TELEGRAM_ALLOWED_USER_IDS": "99"}
+
+
 def test_env_file_is_owner_only(tmp_path):
     env = tmp_path / ".env"
     write_env(env, {"TELEGRAM_BOT_TOKEN": "1:secret"})
@@ -81,6 +93,14 @@ def test_parse_user_ids():
     assert checks.parse_user_ids("") == frozenset()
     with pytest.raises(ValueError):
         checks.parse_user_ids("not-a-number")
+
+
+def test_runtime_accepts_the_same_user_id_list_as_setup(tmp_path, monkeypatch):
+    from gigloop.config import Settings
+
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", " 42 , 43; ")
+    settings = Settings.from_env(env_path=tmp_path / "missing.env")
+    assert settings.allowed_user_ids == checks.parse_user_ids(" 42 , 43; ") == frozenset({42, 43})
 
 
 def test_model_tag_matching():

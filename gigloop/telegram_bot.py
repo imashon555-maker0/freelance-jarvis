@@ -40,10 +40,14 @@ def handle_approval(
     retried for the human: an ambiguous confirm must not be sent twice.
 
     `shown_text` is the message the human is looking at. The approval is checked against
-    a hash of that text, not against the hash stored when the action was queued.
+    a hash of that text, not against the hash stored when the action was queued. The
+    stored action must also still render that same message, so a payload change made
+    after the message was sent (a new bid, for example) voids the approval.
     """
     if shown_text is None:
         return "Not sent: I cannot read the message you tapped, so I cannot check it."
+    if announce_text(action) != shown_text:
+        return "Not sent: content changed since you were shown it"
 
     decision = gate.approve(
         action.id,
@@ -235,13 +239,25 @@ class PollConfig:
 
 
 def announce_text(action: PendingAction) -> str:
-    """The exact message a queued action is shown in. Pure, so its hash is stable."""
+    """The exact message a queued action is shown in. Pure, so its hash is stable.
+
+    Everything the submission spends is in this text: the draft, the bid and the
+    budget. The tap is checked against this message, so the human can approve only
+    a bid they have seen.
+    """
     title = str(action.payload.get("title") or action.job_id)
     url = str(action.payload.get("url") or "")
     score = action.payload.get("score")
     header = f"{title}\n{url}".strip()
     if score is not None:
         header = f"[score {score}] {header}"
+    bid = action.payload.get("charged_amount")
+    if isinstance(bid, (int, float)) and not isinstance(bid, bool):
+        budget = action.payload.get("budget")
+        money = f"Bid: ${float(bid):g}"
+        if budget:
+            money += f" (budget: {budget})"
+        header = f"{header}\n{money}"
     return f"{header}\n\n{action.render}"
 
 

@@ -185,8 +185,8 @@ class Database:
     def set_shown_hash(self, action_id: str, shown_hash: str) -> bool:
         """Record the hash of the message that was actually sent to the human.
 
-        Called after the message goes out, so the tap is checked against the text on the
-        screen rather than against the hash stored when the action was queued.
+        Called before the message goes out, so the hash already matches the text on the
+        screen when the first tap can arrive. It replaces the hash stored at queue time.
         """
         cursor = self.conn.execute(
             "UPDATE pending_actions SET content_hash = ? WHERE id = ? AND status = 'pending'",

@@ -34,7 +34,7 @@ def read_env(path: Path | str) -> dict[str, str]:
     if not file.exists():
         return {}
     try:
-        return parse_env(file.read_text(encoding="utf-8"))
+        return parse_env(file.read_text(encoding="utf-8-sig"))
     except OSError:
         return {}
 
@@ -106,7 +106,8 @@ def lock_to_owner(path: Path | str) -> None:
 def write_env(path: Path | str, values: dict[str, str]) -> None:
     """Update `values` in place, appending any key the file did not have."""
     file = Path(path)
-    existing = file.read_text(encoding="utf-8") if file.exists() else ""
+    # utf-8-sig drops a BOM from Notepad-style files, so the first key still matches.
+    existing = file.read_text(encoding="utf-8-sig") if file.exists() else ""
     pending = dict(values)
 
     lines = existing.splitlines()

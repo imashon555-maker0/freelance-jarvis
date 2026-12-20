@@ -214,6 +214,11 @@ def cmd_serve(_args: argparse.Namespace) -> int:
         )
     elif settings.poll_interval_seconds <= 0:
         print("POLL_INTERVAL_SECONDS=0: background polling is off; /sweep still works.")
+    else:
+        print(
+            "background polling is off until you sign in to Upwork "
+            "(`gigloop upwork login`); /sweep still works."
+        )
 
     print("gigloop running. Ctrl+C to stop.")
     application.run_polling()
@@ -338,7 +343,10 @@ def cmd_upwork_sweep(args: argparse.Namespace) -> int:
         note = candidate.score.rejected_reason or "; ".join(candidate.violations)
         print(f"  {candidate.job.id[:20]:20} {candidate.score.total:4.2f}  {note}")
     for action in result.queued:
-        print(f"\nqueued {action.id} (expires in {settings.approval_ttl_minutes}m)")
+        print(
+            f"\nqueued {action.id} (expires in {settings.approval_ttl_minutes}m; "
+            "no Telegram buttons: only /sweep in Telegram can approve)"
+        )
         print(action.render)
     print("\nNothing was submitted. Approval is required for every proposal.")
     return 0
