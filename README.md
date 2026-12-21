@@ -93,7 +93,8 @@ The Telegram commands run the same parts on demand: `/sweep`, `/chat`, `/work`,
 ### What the code can never do
 
 - Send a proposal, a client message or a delivery without an approval tap.
-- Send the same action twice, or retry a failed confirm by itself.
+- Send the same action twice, retry a failed confirm by itself, or offer two delivery
+  cards for the same milestone.
 - Submit a draft you did not see, or one that changed after you saw it.
 - Write files outside the job folder, or run model-written code.
 - Control a browser on upwork.com. `mcp.upwork.com/mcp` is the only path to Upwork.
@@ -380,7 +381,10 @@ report says so.
 
 - **Upload reminder.** If the files are still not on Upwork 30 minutes after you tap
   Deliver, the bot sends one reminder with the upload link. It keeps checking until the
-  files arrive or you tap Cancel, and a card that expires does nothing.
+  files arrive or you tap Cancel, and a card that expires does nothing. If the upload
+  session ends on Upwork, the bot sends one message that says nothing was submitted.
+- **One delivery per milestone.** `/work` does not queue a second Deliver or Submit
+  card for a milestone that already has an open or submitted delivery.
 - **Note to client.** The local model writes the note from the attached file names and
   the check report; the fixed short text is the fallback if the model fails or returns
   nothing. You always read the note on the Submit card before you tap Submit.

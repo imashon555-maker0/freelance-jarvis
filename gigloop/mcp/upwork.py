@@ -245,7 +245,7 @@ class UpworkMcpClient:
         if org_uid:
             arguments["org_uid"] = org_uid
 
-        payload = self._unwrap(self._call("find_jobs", **arguments))
+        payload = self._unwrap(self._call_checked("find_jobs", **arguments))
         return _records(payload)
 
     def search_jobs(
@@ -263,13 +263,14 @@ class UpworkMcpClient:
         arguments: dict[str, Any] = {"action": "search", "params": params}
         if org_uid:
             arguments["org_uid"] = org_uid
-        return _records(self._unwrap(self._call("find_jobs", **arguments)))
+        return _records(self._unwrap(self._call_checked("find_jobs", **arguments)))
 
     def get_job(self, job_reference: str) -> dict[str, Any]:
         """Accepts a numeric id, a ~02… ciphertext, or a full job URL."""
         payload = self._unwrap(
-            self._call("find_jobs", action="get", params={"id": job_reference})
+            self._call_checked("find_jobs", action="get", params={"id": job_reference})
         )
+        _raise_on_error_payload("find_jobs", payload)
         if isinstance(payload, dict) and isinstance(payload.get("job"), dict):
             return payload["job"]
         return payload if isinstance(payload, dict) else {}
@@ -302,7 +303,9 @@ class UpworkMcpClient:
             params["milestone"] = milestone
         if team_org_id:
             params["team_org_id"] = team_org_id
-        return self._unwrap(self._call("manage_proposals", action="create", params=params))
+        return self._unwrap(
+            self._call_checked("manage_proposals", action="create", params=params)
+        )
 
     def confirm_proposal(self, draft_id: str) -> dict[str, Any]:
         """Step 2 — the only call that spends Connects. Our gate guards this."""
@@ -321,7 +324,9 @@ class UpworkMcpClient:
     def pending_invitation(self, job_id: str) -> bool:
         """Invitations cannot be 'applied' to; apply would be the wrong call."""
         payload = self._unwrap(
-            self._call("list_freelancer_proposals", action="invitations", params={"limit": 50})
+            self._call_checked(
+                "list_freelancer_proposals", action="invitations", params={"limit": 50}
+            )
         )
         for record in _records(payload):
             reference = str(record.get("job_id") or record.get("job_reference") or "")
@@ -330,7 +335,9 @@ class UpworkMcpClient:
         return False
 
     def dashboard(self) -> dict[str, Any]:
-        return self._unwrap(self._call("get_freelancer_dashboard", action="check"))
+        return self._unwrap(
+            self._call_checked("get_freelancer_dashboard", action="check")
+        )
 
     # --- client messages --------------------------------------------------
     def _org(self, org_uid: str | None) -> str | None:
@@ -576,6 +583,8 @@ def _records(
     if isinstance(payload, list):
         return [r for r in payload if isinstance(r, dict)]
     if isinstance(payload, dict):
+        if not payload or payload.get("error") or payload.get("error_code"):
+            return []
         for key in keys:
             value = payload.get(key)
             if isinstance(value, list):

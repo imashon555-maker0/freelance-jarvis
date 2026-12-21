@@ -440,11 +440,14 @@ class OAuthTokenProvider:
         self.store = store
         self.refresh_leeway = refresh_leeway
         self._tokens = store.load()
+        self._lock = threading.Lock()
 
     def __call__(self) -> str | None:
-        if self._tokens is None:
-            return None
-        if self._tokens.expires_in <= self.refresh_leeway:
-            self._tokens = refresh(self._tokens)
-            self.store.save(self._tokens)
-        return self._tokens.access_token
+        # The poll thread and a button handler can ask at the same time; refresh once.
+        with self._lock:
+            if self._tokens is None:
+                return None
+            if self._tokens.expires_in <= self.refresh_leeway:
+                self._tokens = refresh(self._tokens)
+                self.store.save(self._tokens)
+            return self._tokens.access_token

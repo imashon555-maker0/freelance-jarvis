@@ -195,6 +195,30 @@ def propose_delivery(
             "No delivery card queued: no active milestone was found on this contract "
             f"(states: {states}). Submit the work on Upwork yourself."
         )
+    # One open delivery per milestone: two cards could submit the same milestone twice.
+    existing = [
+        action
+        for action in db.actions_for_job(contract_id)
+        if action.status in {"pending", "approved"}
+        and action.payload.get("milestone_id") == active["id"]
+    ]
+    for action in existing:
+        submit_state = str(action.payload.get("submit_state") or "")
+        if action.kind == "delivery_submit" and submit_state in {
+            "submitted",
+            "action_required",
+        }:
+            db.record(contract_id, "delivery", "already_submitted", action.id)
+            return None, (
+                "No delivery card queued: this milestone is already submitted "
+                f"({submit_state}). Nothing new was queued."
+            )
+    if existing:
+        db.record(contract_id, "delivery", "already_open", existing[0].id)
+        return None, (
+            "No delivery card queued: a delivery for this milestone is already open "
+            f"({existing[0].id}). Use the existing card."
+        )
     action = gate.propose(
         kind="delivery",
         job_id=contract_id,
@@ -309,6 +333,15 @@ def poll_deliveries(
         if state in {"expired", "failed", "error"}:
             db.update_payload(action.id, {"upload_state": state})
             db.record(action.job_id, "delivery", f"upload_{state}", task_id)
+            items.append(
+                Notice(
+                    chat_id=action.chat_id or chat_id,
+                    text=(
+                        f"Upload session {state}. Nothing was submitted. "
+                        f"Run /work {action.job_id} again to start a new delivery."
+                    ),
+                )
+            )
             continue
         uids, names = uploaded_files(status)
         if not uids:

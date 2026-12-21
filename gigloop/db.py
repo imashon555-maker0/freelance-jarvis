@@ -118,6 +118,11 @@ class Database:
         self.conn.commit()
         return cursor.rowcount == 1
 
+    def unmark_seen(self, job_id: str) -> None:
+        """Let the next sweep retry a job whose drafting failed (e.g. model was down)."""
+        self.conn.execute("DELETE FROM seen_jobs WHERE job_id = ?", (job_id,))
+        self.conn.commit()
+
     # --- pending actions ---------------------------------------------------
     def create_pending(
         self,
@@ -178,6 +183,18 @@ class Database:
             "SELECT * FROM pending_actions WHERE kind = ? AND status = ? "
             "ORDER BY created_at",
             (kind, status),
+        ).fetchall()
+        return [_action_from_row(row) for row in rows]
+
+    def actions_for_job(
+        self, job_id: str, kinds: tuple[str, ...] = ("delivery", "delivery_submit")
+    ) -> list[PendingAction]:
+        """Every action for one job in any state, oldest first (duplicate guard)."""
+        placeholders = ",".join("?" for _ in kinds)
+        rows = self.conn.execute(
+            f"SELECT * FROM pending_actions WHERE job_id = ? AND kind IN ({placeholders}) "
+            "ORDER BY created_at",
+            (job_id, *kinds),
         ).fetchall()
         return [_action_from_row(row) for row in rows]
 

@@ -224,33 +224,43 @@ def cmd_serve(_args: argparse.Namespace) -> int:
 
     application = build_application(settings, db, gate)
 
+    # These two run in a worker thread (so the bot stays responsive), and sqlite3
+    # connections belong to the thread that made them: each call opens its own.
     def sweep(chat_id_for_notify: int):
-        result = run_sweep(
-            source=source,
-            db=db,
-            gate=gate,
-            model=model,
-            profile=DEFAULT_PROFILE,
-            settings=settings,
-            chat_id=chat_id_for_notify,
-        )
-        print(result.summary())
-        return result.queued
+        worker_db = Database(settings.db_path)
+        try:
+            result = run_sweep(
+                source=source,
+                db=worker_db,
+                gate=ApprovalGate(worker_db, settings.approval_ttl_minutes),
+                model=model,
+                profile=DEFAULT_PROFILE,
+                settings=settings,
+                chat_id=chat_id_for_notify,
+            )
+            print(result.summary())
+            return result.queued
+        finally:
+            worker_db.close()
 
     def chat(chat_id_for_notify: int):
         from .chat import run_chat
 
-        result = run_chat(
-            client=chat_client,
-            db=db,
-            gate=gate,
-            model=model,
-            profile=DEFAULT_PROFILE,
-            settings=settings,
-            chat_id=chat_id_for_notify,
-        )
-        print(result.summary())
-        return result.queued
+        worker_db = Database(settings.db_path)
+        try:
+            result = run_chat(
+                client=chat_client,
+                db=worker_db,
+                gate=ApprovalGate(worker_db, settings.approval_ttl_minutes),
+                model=model,
+                profile=DEFAULT_PROFILE,
+                settings=settings,
+                chat_id=chat_id_for_notify,
+            )
+            print(result.summary())
+            return result.queued
+        finally:
+            worker_db.close()
 
     application.bot_data["sweep"] = sweep
     application.bot_data["send_proposal"] = sender

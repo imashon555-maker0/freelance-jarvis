@@ -210,12 +210,17 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
             await update.effective_message.reply_text("No sweep configured.")
             return
         await update.effective_message.reply_text("Sweeping…")
-        queued = runner(chat_id_for_notify=int(update.effective_chat.id))
+        chat_id = int(update.effective_chat.id)
+        try:
+            queued = await asyncio.to_thread(runner, chat_id_for_notify=chat_id)
+        except Exception as exc:  # noqa: BLE001 - show the real reason
+            await update.effective_message.reply_text(f"Sweep failed: {exc}")
+            return
         if not queued:
             await update.effective_message.reply_text("Nothing cleared the bar this sweep.")
             return
         mark_shown(db, queued)
-        await announce(context.bot, int(update.effective_chat.id), queued)
+        await announce(context.bot, chat_id, queued)
 
     async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await guard(update):
@@ -225,12 +230,17 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
             await update.effective_message.reply_text("No client chat configured.")
             return
         await update.effective_message.reply_text("Checking client messages…")
-        queued = runner(chat_id_for_notify=int(update.effective_chat.id))
+        chat_id = int(update.effective_chat.id)
+        try:
+            queued = await asyncio.to_thread(runner, chat_id_for_notify=chat_id)
+        except Exception as exc:  # noqa: BLE001 - show the real reason
+            await update.effective_message.reply_text(f"Chat failed: {exc}")
+            return
         if not queued:
             await update.effective_message.reply_text("No new client messages.")
             return
         mark_shown(db, queued)
-        await announce(context.bot, int(update.effective_chat.id), queued)
+        await announce(context.bot, chat_id, queued)
 
     async def work(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await guard(update):
@@ -472,13 +482,32 @@ def _delivery_submit_announce_text(action: PendingAction) -> str:
     return "\n".join(lines)
 
 
+TELEGRAM_TEXT_LIMIT = 4000
+
+
+def _cap_text(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> str:
+    """Telegram rejects messages over 4096 characters, so every card is cut to fit.
+
+    The cut is deterministic and lives inside `announce_text`, so the text that is sent
+    and the text the tap is checked against are always the same string.
+    """
+    if len(text) <= limit:
+        return text
+    return text[: limit - 20].rstrip() + "\n… (cut)"
+
+
 def announce_text(action: PendingAction) -> str:
     """The exact message a queued action is shown in. Pure, so its hash is stable.
 
     Everything the submission spends is in this text: the draft, the bid, the budget,
     and any screening questions with their answers. The tap is checked against this
-    message, so the human can approve only what they have seen.
+    message, so the human can approve only what they have seen. A card that would be
+    too long for Telegram is cut to fit, before it is sent and before it is hashed.
     """
+    return _cap_text(_announce_body(action))
+
+
+def _announce_body(action: PendingAction) -> str:
     if action.kind == "delivery":
         return _delivery_announce_text(action)
     if action.kind == "delivery_submit":
@@ -534,54 +563,68 @@ async def announce(bot, chat_id: int, queued: list[PendingAction | Notice]) -> N
 
 def _tick(
     config: PollConfig, settings: Settings, *, sweep: bool = True
-) -> list[PendingAction | Notice]:
-    """One tick in a worker thread, on its own connection.
+) -> tuple[list[PendingAction | Notice], list[str]]:
+    """One tick in a worker thread, on its own connection. Returns (queued, errors).
 
     A separate SQLite connection is what makes `asyncio.to_thread` safe here: sqlite3
     objects belong to the thread that created them, and the handlers keep using theirs.
-    `sweep=False` skips job search but still reads client messages.
+    `sweep=False` skips job search but still reads client chat and checks deliveries.
+    One failing stage never stops the others in the same tick.
     """
     db = Database(config.db_path)
     try:
         gate = ApprovalGate(db, ttl_minutes=settings.approval_ttl_minutes)
         queued: list[PendingAction | Notice] = []
+        errors: list[str] = []
         if sweep:
-            result = run_sweep(
-                source=config.source,
-                db=db,
-                gate=gate,
-                model=config.model,
-                profile=config.profile,
-                settings=settings,
-                chat_id=config.chat_id,
-            )
-            queued.extend(result.queued)
-        if config.messages is not None:
-            chat_result = run_chat(
-                client=config.messages,
-                db=db,
-                gate=gate,
-                model=config.model,
-                profile=config.profile,
-                settings=settings,
-                chat_id=config.chat_id,
-            )
-            queued.extend(chat_result.queued)
-        if config.deliveries is not None:
-            queued.extend(
-                poll_deliveries(
-                    client=config.deliveries,
+            try:
+                result = run_sweep(
+                    source=config.source,
                     db=db,
                     gate=gate,
-                    chat_id=config.chat_id,
                     model=config.model,
+                    profile=config.profile,
+                    settings=settings,
+                    chat_id=config.chat_id,
                 )
-            )
-            queued.extend(
-                poll_status(client=config.deliveries, db=db, chat_id=config.chat_id)
-            )
+                queued.extend(result.queued)
+            except Exception as exc:  # noqa: BLE001 - keep the other stages running
+                errors.append(str(exc))
+        if config.messages is not None:
+            try:
+                chat_result = run_chat(
+                    client=config.messages,
+                    db=db,
+                    gate=gate,
+                    model=config.model,
+                    profile=config.profile,
+                    settings=settings,
+                    chat_id=config.chat_id,
+                )
+                queued.extend(chat_result.queued)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"chat: {exc}")
+        if config.deliveries is not None:
+            try:
+                queued.extend(
+                    poll_deliveries(
+                        client=config.deliveries,
+                        db=db,
+                        gate=gate,
+                        chat_id=config.chat_id,
+                        model=config.model,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"delivery: {exc}")
+            try:
+                queued.extend(
+                    poll_status(client=config.deliveries, db=db, chat_id=config.chat_id)
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"status: {exc}")
         mark_shown(db, queued)
-        return queued
+        return queued, errors
     finally:
         db.close()
 
@@ -589,20 +632,29 @@ def _tick(
 async def poll_loop(bot, config: PollConfig, settings: Settings) -> None:
     """Sweep every `interval_seconds` and push anything new to the owner.
 
-    Deliberately unkillable: a failed tick is reported once and the loop carries on, so
-    a cold model or a flaky connection cannot silently end the feed. Quiet hours pause
-    job sweeps, not client chat: a client message still reaches you at night.
+    Deliberately unkillable: a failed tick, or a Telegram send that fails, is reported
+    once and the loop carries on, so a cold model or a flaky connection cannot silently
+    end the feed. Quiet hours pause job sweeps, not client chat or delivery checks: a
+    client message or an upload still reaches you at night.
     """
     while True:
         awake = not settings.in_quiet_hours(datetime.now().time())
         if awake or config.messages is not None or config.deliveries is not None:
+            queued: list[PendingAction | Notice] = []
+            errors: list[str] = []
             try:
-                queued = await asyncio.to_thread(_tick, config, settings, sweep=awake)
+                queued, errors = await asyncio.to_thread(
+                    _tick, config, settings, sweep=awake
+                )
             except Exception as exc:  # noqa: BLE001 - a tick must never end the loop
-                await _safe_send(bot, config.chat_id, f"Poll failed: {exc}")
-            else:
-                if queued:
+                errors = [str(exc)]
+            if queued:
+                try:
                     await announce(bot, config.chat_id, queued)
+                except Exception as exc:  # noqa: BLE001 - a send failure must not end the loop
+                    errors.append(f"could not send the cards: {exc}")
+            for error in errors:
+                await _safe_send(bot, config.chat_id, f"Poll failed: {error}")
         await asyncio.sleep(config.interval_seconds)
 
 

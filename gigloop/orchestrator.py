@@ -110,7 +110,12 @@ def run_sweep(
         job = detailed
         candidate.job = job
 
-        draft = model.draft(job, profile)
+        try:
+            draft = model.draft(job, profile)
+        except Exception:
+            # Free the job so the next sweep retries it when the model is back.
+            db.unmark_seen(job.id)
+            raise
         body = render(draft, profile, job)
 
         problems: list[str] = []
@@ -132,7 +137,11 @@ def run_sweep(
         questions = job.screening_questions
         answers: tuple[str, ...] = ()
         if questions:
-            answers = tuple(str(item).strip() for item in model.answer(job, profile))
+            try:
+                answers = tuple(str(item).strip() for item in model.answer(job, profile))
+            except Exception:
+                db.unmark_seen(job.id)
+                raise
             if len(answers) != len(questions) or not all(answers):
                 # No answers, or partial ones: skip the job rather than guess.
                 result.blocked_by_questions += 1
