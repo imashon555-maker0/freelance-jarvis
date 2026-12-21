@@ -8,7 +8,9 @@ without a GPU.
 
 from __future__ import annotations
 
+import csv
 import html
+import io
 import json
 import re
 from typing import Protocol
@@ -52,6 +54,16 @@ Rules, all mandatory:
 - index.html must have a <title>, a viewport meta tag, at least 40 words of real copy taken from the brief, alt text on every image, and no "lorem ipsum".
 - Every local link must point to a file you also return.
 - Do not invent prices, dates, client names or testimonials that are not in the brief.
+- If failed checks are listed, fix every one of them."""
+
+
+CLEANUP_PROMPT = """You clean a CSV file for a freelance client.
+Return JSON only, with the key "files": an object mapping relative file names to file text.
+Rules, all mandatory:
+- Include "clean.csv" and "clean.py".
+- "clean.csv" is the cleaned data. Remove duplicates and blank rows. Keep every column name from the input header. Do not drop rows unless the brief asks.
+- "clean.py" is a short Python standard-library script that reads "input.csv" and writes "clean.csv" with the same result. No network, no other output file.
+- Do not invent data. Keep values as they are unless the brief says to change them.
 - If failed checks are listed, fix every one of them."""
 
 
@@ -188,12 +200,13 @@ class OllamaClient:
                 "job_title": brief.title,
                 "job_brief": brief.description[:3000],
                 "service_line": brief.line,
+                "input_csv": brief.input_csv[:6000] if brief.line == DATA else "",
                 "client_messages": list(brief.messages[-6:]),
                 "failed_checks": list(feedback),
             },
             indent=2,
         )
-        raw = self._chat(BUILD_PROMPT, user)
+        raw = self._chat(CLEANUP_PROMPT if brief.line == DATA else BUILD_PROMPT, user)
         data = json.loads(raw)
         files = data.get("files")
         if not isinstance(files, dict):
@@ -280,6 +293,8 @@ class FakeModel:
         )
 
     def build(self, brief: WorkBrief, feedback: tuple[str, ...]) -> dict[str, str]:
+        if brief.line == DATA:
+            return _fake_cleanup(brief.input_csv)
         heading = html.escape(brief.title.strip() or "Your project")
         copy = (
             "You need a simple page that tells visitors what you offer and how to reach you. "
@@ -329,6 +344,56 @@ class FakeModel:
             "main { max-width: 40rem; margin: 0 auto; padding: 2rem 1rem; }\n"
         )
         return {"index.html": index, "contact.html": contact, "styles.css": css}
+
+
+CLEANUP_SCRIPT = '''import csv
+
+
+def clean(source="input.csv", target="clean.csv"):
+    with open(source, newline="", encoding="utf-8-sig") as handle:
+        rows = [
+            [cell.strip() for cell in row]
+            for row in csv.reader(handle)
+            if any(cell.strip() for cell in row)
+        ]
+    header, body = rows[0], rows[1:]
+    seen, unique = set(), []
+    for row in body:
+        key = tuple(row)
+        if key not in seen:
+            seen.add(key)
+            unique.append(row)
+    with open(target, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(header)
+        writer.writerows(unique)
+
+
+if __name__ == "__main__":
+    clean()
+'''
+
+
+def _fake_cleanup(input_csv: str) -> dict[str, str]:
+    """Deterministic cleanup: trim cells, drop blank rows, remove duplicate rows."""
+    rows = [
+        [cell.strip() for cell in row]
+        for row in csv.reader(io.StringIO(input_csv))
+        if any(cell.strip() for cell in row)
+    ]
+    rows = rows or [["column"]]
+    header, body = rows[0], rows[1:]
+    seen, unique = set(), []
+    for row in body:
+        key = tuple(row)
+        if key not in seen:
+            seen.add(key)
+            unique.append(row)
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(header)
+    writer.writerows(unique)
+    return {"clean.csv": out.getvalue(), "clean.py": CLEANUP_SCRIPT}
 
 
 def build_model(settings, *, offline: bool = False) -> ModelClient:

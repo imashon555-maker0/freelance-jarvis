@@ -184,6 +184,7 @@ gigloop demo                  # offline end-to-end: fixtures + fake model, no ne
 gigloop lint "path/to/draft.txt"
 gigloop expire
 gigloop work demo-contract --brief-file brief.txt --offline   # build + check a landing page
+gigloop work data-contract --line data --brief-file brief.txt --input-file client.csv --offline
 gigloop serve                 # Telegram bot; needs the token and your user ID
 ```
 
@@ -195,8 +196,8 @@ exists, and fixture jobs with no submitter when it does not — so an approval c
 claim a fixture job was sent.
 
 While it runs and Upwork is signed in, a background loop sweeps every
-`POLL_INTERVAL_SECONDS` (75s, `0` disables), skips quiet hours instead of sweeping and
-suppressing, and pushes each new job to you with its buttons. Without Upwork tokens the
+`POLL_INTERVAL_SECONDS` (75s, `0` disables), pauses job sweeps during quiet hours, and
+pushes each new job to you with its buttons. Without Upwork tokens the
 loop is off; `/sweep` still works. That loop is what puts a proposal in front of you inside the 3–4 minute
 window where reply rate is +78%. Each tick runs on its own SQLite connection in a worker
 thread, so a slow model never freezes the buttons; a failed tick is reported once and the
@@ -221,6 +222,8 @@ you one card on Telegram: the client's message and your drafted reply, with **Se
 - **`/chat` checks now.** The CLI has `gigloop upwork chat --offline` for the same read
   without Telegram. Items queued there have no buttons, so use `/chat` in Telegram to
   approve one.
+- **Any time.** Quiet hours pause job sweeps only. Client chat keeps running, so a client
+  message reaches you at night with a draft reply.
 - `UPWORK_ORG_UID` in `.env` picks the account to read messages for when the login has
   more than one.
 
@@ -242,8 +245,14 @@ own folder, `work/<contract_id>/`, and checks it. It sends nothing to the client
    real browser; whether the copy matches the brief in meaning), and the exit code is 0
    only when every check passed.
 
-Only the web line is built for now. Data cleanup and delivery (step 3) are not wired.
-Use `--offline` to run it with the fake model, with no GPU and no network.
+For data cleanup, add `--line data --input-file client.csv`. The runner copies the CSV
+into the job folder as `input.csv`; the model returns `clean.csv` and `clean.py`; the
+checks reconcile row counts, columns, blank cells and duplicate rows, and confirm the
+script writes an output file. The generated script is **never executed** by the runner:
+the report says the script was not run, so a person can run it later if they want to.
+
+Writing and delivery (step 3) are not wired. Use `--offline` to run the runner with the
+fake model, with no GPU and no network.
 
 ## Upwork MCP
 
@@ -305,7 +314,7 @@ To verify the whole client without credentials:
 | `gigloop/jobsources.py` | Fixtures, and the Upwork MCP adapter seam |
 | `gigloop/orchestrator.py` | One sweep: fetch → score → draft → lint → queue |
 | `gigloop/chat.py` | Client chat: read unread messages → draft reply → queue for a tap |
-| `gigloop/work.py` | Job runner: build a landing page in its own folder → check → fix |
+| `gigloop/work.py` | Job runner: build a page or CSV cleanup in its own folder → check → fix |
 | `gigloop/evals.py` | Rubric evals for proposals and gates |
 | `gigloop/telegram_bot.py` | Telegram surface (lazy import) |
 | `gigloop/mcp/transport.py` | Streamable-HTTP JSON-RPC, session id, SSE parsing |
@@ -337,6 +346,6 @@ MIT — see [LICENSE](LICENSE).
   own-message flag) are read tolerantly; if a live room parses wrong, send the shape and
   it can be fixed.
 - The job runner is tested with the fake model only. No real Ollama build has been made,
-  it builds landing pages only (not data cleanup or writing), and nothing delivers the
-  work to a client yet.
+  it builds landing pages and CSV cleanups (not writing), and nothing delivers the work
+  to a client yet.
 - GUI control is deliberately absent.

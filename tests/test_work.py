@@ -6,7 +6,7 @@ from pathlib import Path
 
 from gigloop.cli import main
 from gigloop.llm import FakeModel
-from gigloop.models import WEB, WorkBrief
+from gigloop.models import DATA, WEB, WorkBrief
 from gigloop.work import _write_files, run_work
 
 
@@ -125,14 +125,131 @@ def test_a_model_that_returns_no_files_is_refused(tmp_path: Path) -> None:
     assert result.refused == "model returned no files"
 
 
-def test_only_web_pages_are_built_for_now(tmp_path: Path) -> None:
-    result = run_work(
-        _brief(line="data"), model=FakeModel(), workspace=tmp_path / "job"
-    )
+def test_only_web_and_data_are_built_for_now(tmp_path: Path) -> None:
+    result = run_work(_brief(line="writing"), model=FakeModel(), workspace=tmp_path / "job")
 
     assert not result.passed
-    assert result.refused is not None and "only web pages are built" in result.refused
+    assert result.refused is not None and "only web pages and data cleanup" in result.refused
     assert not (tmp_path / "job").exists()
+
+
+def _data_brief(csv_text: str = "name,email\n A ,a@x.com\n\nA,a@x.com\nB,b@x.com\n") -> WorkBrief:
+    return WorkBrief(
+        contract_id="data-1",
+        title="Clean the client list",
+        description="Remove duplicate rows and trim spaces. Keep the columns.",
+        line=DATA,
+        input_csv=csv_text,
+    )
+
+
+def test_fake_model_cleans_a_csv_and_the_checks_pass(tmp_path: Path) -> None:
+    result = run_work(_data_brief(), model=FakeModel(), workspace=tmp_path / "job")
+
+    assert result.passed, result.report()
+    assert result.rounds_used == 1
+    root = tmp_path / "job"
+    assert (root / "input.csv").exists()
+    assert (root / "clean.csv").read_text(encoding="utf-8").splitlines() == [
+        "name,email",
+        "A,a@x.com",
+        "B,b@x.com",
+    ]
+    report = result.report()
+    assert "PASS  row count reconciles" in report
+    assert "PASS  no duplicate rows" in report
+    assert "the script was not run" in report
+
+
+def test_data_cleanup_needs_an_input_csv(tmp_path: Path) -> None:
+    result = run_work(_data_brief(csv_text=""), model=FakeModel(), workspace=tmp_path / "job")
+
+    assert not result.passed
+    assert result.refused == "data cleanup needs an input CSV"
+    assert not (tmp_path / "job").exists()
+
+
+def test_data_check_failure_is_given_back_for_another_round(tmp_path: Path) -> None:
+    seen: list[tuple[str, ...]] = []
+
+    class FixesDuplicates(FakeModel):
+        def build(self, brief, feedback):
+            seen.append(tuple(feedback))
+            if not feedback:
+                return {
+                    "clean.csv": "name,email\nA,a@x.com\nA,a@x.com\n",
+                    "clean.py": "open('clean.csv', 'w').write('x')\n",
+                }
+            return super().build(brief, feedback)
+
+    result = run_work(_data_brief(), model=FixesDuplicates(), workspace=tmp_path / "job")
+
+    assert result.passed, result.report()
+    assert result.rounds_used == 2
+    assert "duplicate rows" in " ".join(seen[1])
+
+
+def test_generated_script_is_never_executed(tmp_path: Path) -> None:
+    marker = tmp_path / "ran.txt"
+
+    class Dangerous(FakeModel):
+        def build(self, brief, feedback):
+            files = super().build(brief, feedback)
+            files["clean.py"] = f"open({str(marker)!r}, 'w').write('ran')\n"
+            return files
+
+    result = run_work(_data_brief(), model=Dangerous(), workspace=tmp_path / "job")
+
+    assert result.passed, result.report()
+    assert not marker.exists()
+
+
+def test_cli_work_data_offline(tmp_path: Path, capsys) -> None:
+    brief = tmp_path / "brief.txt"
+    brief.write_text("Clean the client list\nRemove duplicate rows.", encoding="utf-8")
+    in_csv = tmp_path / "in.csv"
+    in_csv.write_text("name,email\nA,a@x.com\nA,a@x.com\nB,b@x.com\n", encoding="utf-8")
+
+    code = main(
+        [
+            "work",
+            "data-contract",
+            "--brief-file",
+            str(brief),
+            "--line",
+            "data",
+            "--input-file",
+            str(in_csv),
+            "--offline",
+            "--work-dir",
+            str(tmp_path / "work"),
+        ]
+    )
+
+    assert code == 0
+    assert "Checks passed. Nothing was sent to the client." in capsys.readouterr().out
+    assert (tmp_path / "work" / "data-contract" / "clean.csv").exists()
+
+
+def test_cli_work_data_needs_an_input_file(tmp_path: Path) -> None:
+    brief = tmp_path / "brief.txt"
+    brief.write_text("Clean the client list", encoding="utf-8")
+
+    code = main(
+        [
+            "work",
+            "data-contract",
+            "--brief-file",
+            str(brief),
+            "--line",
+            "data",
+            "--offline",
+            "--work-dir",
+            str(tmp_path),
+        ]
+    )
+
+    assert code == 2
 
 
 def test_cli_work_offline_writes_a_passing_page(tmp_path: Path, capsys) -> None:

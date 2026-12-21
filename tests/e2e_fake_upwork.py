@@ -48,6 +48,14 @@ def main() -> int:
             "One-page site for a coffee shop\nShow opening hours and a contact link.",
             encoding="utf-8",
         )
+        data_brief = tmp / "data_brief.txt"
+        data_brief.write_text(
+            "Clean the client list\nRemove duplicate rows and trim spaces.", encoding="utf-8"
+        )
+        data_input = tmp / "input.csv"
+        data_input.write_text(
+            "name,email\nA,a@x.com\nA,a@x.com\nB,b@x.com\n", encoding="utf-8"
+        )
         commands = [
             ["upwork", "tools"],
             ["upwork", "dashboard"],
@@ -59,6 +67,19 @@ def main() -> int:
                 "demo-contract",
                 "--brief-file",
                 str(brief),
+                "--offline",
+                "--work-dir",
+                str(tmp / "work"),
+            ],
+            [
+                "work",
+                "data-contract",
+                "--brief-file",
+                str(data_brief),
+                "--line",
+                "data",
+                "--input-file",
+                str(data_input),
                 "--offline",
                 "--work-dir",
                 str(tmp / "work"),

@@ -97,6 +97,8 @@ class WorkBrief:
     description: str
     line: str = WEB
     messages: tuple[str, ...] = ()
+    # The client's CSV as text, for data cleanup briefs.
+    input_csv: str = ""
 
 
 @dataclass(frozen=True)

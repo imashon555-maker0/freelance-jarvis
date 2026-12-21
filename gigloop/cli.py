@@ -262,7 +262,7 @@ def cmd_evals(_args: argparse.Namespace) -> int:
 
 
 def cmd_work(args: argparse.Namespace) -> int:
-    from .models import WEB, WorkBrief
+    from .models import DATA, WorkBrief
     from .work import run_work
 
     settings = Settings.from_env()
@@ -274,6 +274,16 @@ def cmd_work(args: argparse.Namespace) -> int:
     if not description:
         print(f"brief file is empty: {brief_path}", file=sys.stderr)
         return 2
+    input_csv = ""
+    if args.line == DATA:
+        if not args.input_file:
+            print("data cleanup needs --input-file (the client's CSV)", file=sys.stderr)
+            return 2
+        input_path = Path(args.input_file)
+        if not input_path.exists():
+            print(f"no such input CSV: {input_path}", file=sys.stderr)
+            return 2
+        input_csv = input_path.read_text(encoding="utf-8-sig")
     contract_id = args.contract_id.strip()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", contract_id):
         print(
@@ -286,7 +296,11 @@ def cmd_work(args: argparse.Namespace) -> int:
     )[:120]
     workspace = Path(args.work_dir) / contract_id
     brief = WorkBrief(
-        contract_id=contract_id, title=title, description=description, line=WEB
+        contract_id=contract_id,
+        title=title,
+        description=description,
+        line=args.line,
+        input_csv=input_csv,
     )
     model = FakeModel() if args.offline else build_model(settings)
     try:
@@ -478,6 +492,13 @@ def build_parser() -> argparse.ArgumentParser:
     work.add_argument("contract_id")
     work.add_argument("--brief-file", required=True, help="text file with the job brief")
     work.add_argument("--title", default="", help="job title (default: first line of the brief)")
+    work.add_argument(
+        "--line",
+        choices=("web", "data"),
+        default="web",
+        help="work type: web page (default) or data cleanup",
+    )
+    work.add_argument("--input-file", default="", help="client's CSV, required for --line data")
     work.add_argument("--rounds", type=int, default=3, help="build/check rounds (default 3)")
     work.add_argument(
         "--offline", action="store_true", help="use the fake model instead of Ollama"

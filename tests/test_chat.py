@@ -26,7 +26,7 @@ from gigloop.llm import FakeModel
 from gigloop.mcp.fake_server import FakeMcpServer
 from gigloop.mcp.oauth import OAuthTokenProvider, TokenStore, login
 from gigloop.mcp.transport import StreamableHttpTransport
-from gigloop.mcp.upwork import UpworkMcpClient
+from gigloop.mcp.upwork import UpworkJobSource, UpworkMcpClient
 from gigloop.submit import ReplyReceipt, SubmitError, send_reply_action
 from gigloop.telegram_bot import (
     PollConfig,
@@ -329,3 +329,42 @@ def test_the_background_loop_pushes_client_messages_with_buttons(
     assert "Can you start on Monday?" in str(cards[0]["text"])
     assert "Your reply:" in str(cards[0]["text"])
     assert fake.sent_messages == []
+
+
+def test_client_chat_ignores_quiet_hours_while_job_sweeps_wait(
+    signed_in, tmp_path: Path
+) -> None:
+    _fake, client = signed_in
+    bot = FakeBot()
+    settings = Settings(quiet_start=clock(0, 0), quiet_end=clock(23, 59))
+    config = PollConfig(
+        source=UpworkJobSource(client),
+        model=FakeModel(),
+        profile=DEFAULT_PROFILE,
+        db_path=tmp_path / "gigloop.db",
+        chat_id=42,
+        interval_seconds=0.02,
+        messages=client,
+    )
+
+    async def scenario() -> None:
+        task = asyncio.create_task(poll_loop(bot, config, settings))
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not any(m["buttons"] for m in bot.sent):
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.15)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+
+    cards = [m for m in bot.sent if m["buttons"]]
+    assert len(cards) == 1
+    assert "Your reply:" in str(cards[0]["text"])
+    # Quiet hours: the job sweep did not run, so no proposal card appeared.
+    assert len(bot.sent) == 2  # the "Queued 1" header and one card
+    assert "Bid:" not in str(cards[0]["text"])
+    assert "Screening questions" not in str(cards[0]["text"])

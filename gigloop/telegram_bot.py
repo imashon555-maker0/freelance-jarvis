@@ -351,25 +351,30 @@ async def announce(bot, chat_id: int, queued: list[PendingAction]) -> None:
         )
 
 
-def _tick(config: PollConfig, settings: Settings) -> list[PendingAction]:
-    """One sweep in a worker thread, on its own connection.
+def _tick(
+    config: PollConfig, settings: Settings, *, sweep: bool = True
+) -> list[PendingAction]:
+    """One tick in a worker thread, on its own connection.
 
     A separate SQLite connection is what makes `asyncio.to_thread` safe here: sqlite3
     objects belong to the thread that created them, and the handlers keep using theirs.
+    `sweep=False` skips job search but still reads client messages.
     """
     db = Database(config.db_path)
     try:
         gate = ApprovalGate(db, ttl_minutes=settings.approval_ttl_minutes)
-        result = run_sweep(
-            source=config.source,
-            db=db,
-            gate=gate,
-            model=config.model,
-            profile=config.profile,
-            settings=settings,
-            chat_id=config.chat_id,
-        )
-        queued = list(result.queued)
+        queued: list[PendingAction] = []
+        if sweep:
+            result = run_sweep(
+                source=config.source,
+                db=db,
+                gate=gate,
+                model=config.model,
+                profile=config.profile,
+                settings=settings,
+                chat_id=config.chat_id,
+            )
+            queued.extend(result.queued)
         if config.messages is not None:
             chat_result = run_chat(
                 client=config.messages,
@@ -391,13 +396,14 @@ async def poll_loop(bot, config: PollConfig, settings: Settings) -> None:
     """Sweep every `interval_seconds` and push anything new to the owner.
 
     Deliberately unkillable: a failed tick is reported once and the loop carries on, so
-    a cold model or a flaky connection cannot silently end the feed. Quiet hours are
-    skipped rather than swept and suppressed.
+    a cold model or a flaky connection cannot silently end the feed. Quiet hours pause
+    job sweeps, not client chat: a client message still reaches you at night.
     """
     while True:
-        if not settings.in_quiet_hours(datetime.now().time()):
+        awake = not settings.in_quiet_hours(datetime.now().time())
+        if awake or config.messages is not None:
             try:
-                queued = await asyncio.to_thread(_tick, config, settings)
+                queued = await asyncio.to_thread(_tick, config, settings, sweep=awake)
             except Exception as exc:  # noqa: BLE001 - a tick must never end the loop
                 await _safe_send(bot, config.chat_id, f"Poll failed: {exc}")
             else:
