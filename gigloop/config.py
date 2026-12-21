@@ -81,6 +81,8 @@ class Settings:
 
     upwork_mcp_url: str = "https://mcp.upwork.com/mcp"
     upwork_token_path: Path = Path("data/upwork_tokens.json")
+    # Optional: the account (org_uid) to read messages for, when the login has several.
+    upwork_org_uid: str | None = None
 
     quiet_start: time = time(23, 0)
     quiet_end: time = time(7, 0)
@@ -105,6 +107,7 @@ class Settings:
             approval_ttl_minutes=_int("APPROVAL_TTL_MINUTES", 60),
             upwork_mcp_url=_str("UPWORK_MCP_URL", "https://mcp.upwork.com/mcp"),
             upwork_token_path=Path(_str("UPWORK_TOKEN_PATH", "data/upwork_tokens.json")),
+            upwork_org_uid=os.environ.get("UPWORK_ORG_UID", "").strip() or None,
             quiet_start=_time("QUIET_START", time(23, 0)),
             quiet_end=_time("QUIET_END", time(7, 0)),
             poll_interval_seconds=_int("POLL_INTERVAL_SECONDS", 75),

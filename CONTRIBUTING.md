@@ -73,3 +73,5 @@ These are open, and a real contribution would close one:
 - The Ollama and `getMe` installer steps are unverified without a token and a GPU.
 - Screening questions are drafted from the profile and shown with the proposal for
   approval. No live Upwork screening question has been read or answered yet.
+- Client chat reads rooms and messages and sends an approved reply, tested against the
+  fake server only. No live message has been read or sent yet.

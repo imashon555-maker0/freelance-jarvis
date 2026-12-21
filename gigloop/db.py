@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS outcomes (
     detail TEXT NOT NULL DEFAULT '',
     at     REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS seen_messages (
+    message_id TEXT PRIMARY KEY,
+    room_id    TEXT NOT NULL,
+    first_seen REAL NOT NULL
+);
 """
 
 
@@ -242,6 +248,23 @@ class Database:
             "SELECT COUNT(*) AS n FROM pending_actions WHERE status = 'pending'"
         ).fetchone()
         return int(row["n"])
+
+    # --- seen client messages ----------------------------------------------
+    def message_seen(self, message_id: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM seen_messages WHERE message_id = ?", (message_id,)
+        ).fetchone()
+        return row is not None
+
+    def mark_message_seen(self, message_id: str, room_id: str, now: float | None = None) -> bool:
+        """True if this call is what first marked it (i.e. the message is new)."""
+        cursor = self.conn.execute(
+            "INSERT OR IGNORE INTO seen_messages (message_id, room_id, first_seen) "
+            "VALUES (?, ?, ?)",
+            (message_id, room_id, now if now is not None else time.time()),
+        )
+        self.conn.commit()
+        return cursor.rowcount == 1
 
     # --- outcomes ----------------------------------------------------------
     def record(self, job_id: str, kind: str, result: str, detail: str = "") -> None:

@@ -52,6 +52,20 @@ class Receipt:
     response: dict[str, Any]
 
 
+class MessageClient(Protocol):
+    """The send call a reply needs; `UpworkMcpClient` satisfies this."""
+
+    def send_message(self, room_id: str, message: str, **kwargs: Any) -> dict[str, Any]: ...
+
+
+@dataclass(frozen=True)
+class ReplyReceipt:
+    action_id: str
+    room_id: str
+    message_id: str
+    response: dict[str, Any]
+
+
 def bid_amount(job: Job, rate_floor_hourly: float) -> float:
     """What we offer. Fixed: the midpoint of the posted range. Hourly: never under the floor.
 
@@ -127,4 +141,32 @@ def submit_action(*, client: ProposalClient, action: PendingAction, db: Database
         job_id=action.job_id,
         draft_id=draft_id,
         response=response if isinstance(response, dict) else {"raw": response},
+    )
+
+
+def send_reply_action(*, client: MessageClient, action: PendingAction) -> ReplyReceipt:
+    """Send one approved reply. Direct write, so the approval gate is the only guard.
+
+    A failure raises `SubmitError("send", ...)` and is never retried automatically.
+    """
+    if action.kind != "reply":
+        raise SubmitError("gate", f"unsupported action kind {action.kind!r}")
+    if not action.render.strip():
+        raise SubmitError("gate", "the stored reply is empty")
+    room_id = str(action.payload.get("room_id") or action.job_id or "").strip()
+    if not room_id:
+        raise SubmitError("gate", "no room_id was stored for this reply; re-queue it")
+
+    try:
+        response = client.send_message(room_id, action.render)
+    except Exception as exc:  # surface the reason to the human
+        raise SubmitError("send", str(exc)) from exc
+
+    data = response if isinstance(response, dict) else {"raw": response}
+    sent_id = str(data.get("message_id") or data.get("story_id") or data.get("id") or "")
+    return ReplyReceipt(
+        action_id=action.id,
+        room_id=room_id,
+        message_id=sent_id,
+        response=data,
     )

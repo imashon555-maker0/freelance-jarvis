@@ -14,13 +14,14 @@ from datetime import datetime
 from pathlib import Path
 
 from .approval import ApprovalGate, text_hash
+from .chat import MessageClient, run_chat
 from .config import Settings
 from .db import Database
 from .jobsources import JobSource
 from .llm import ModelClient
 from .models import PendingAction, Profile
 from .orchestrator import run_sweep
-from .submit import Receipt, SubmitError
+from .submit import Receipt, ReplyReceipt, SubmitError
 
 
 def handle_approval(
@@ -32,6 +33,7 @@ def handle_approval(
     user_id: int,
     owner_id: int | None = None,
     shown_text: str | None = None,
+    reply_sender=None,  # Callable[[PendingAction], ReplyReceipt] | None
 ) -> str:
     """The whole outcome of one tap: approve, submit, and say exactly what happened.
 
@@ -58,18 +60,30 @@ def handle_approval(
     if not decision.ok:
         return f"Not sent: {decision.reason}"
 
-    if sender is None:
-        db.record(action.job_id, "send", "no_client", "approved with no client configured")
+    is_reply = action.kind == "reply"
+    kind = "reply" if is_reply else "send"
+    chosen = reply_sender if is_reply else sender
+    if chosen is None:
+        db.record(action.job_id, kind, "no_client", "approved with no client configured")
         return "Approved, but no Upwork client is configured, so nothing was sent."
 
     try:
-        receipt = sender(action)
+        receipt = chosen(action)
     except SubmitError as exc:
-        db.record(action.job_id, "send", "failed", str(exc))
+        db.record(action.job_id, kind, "failed", str(exc))
+        if is_reply:
+            return f"Approved, but not sent ({exc.stage}): {exc}"
         return f"Approved, but not submitted ({exc.stage}): {exc}"
     except Exception as exc:  # noqa: BLE001 - the human needs the real reason
-        db.record(action.job_id, "send", "failed", repr(exc))
+        db.record(action.job_id, kind, "failed", repr(exc))
         return f"Approved, but the send failed: {exc}"
+
+    if is_reply:
+        if not isinstance(receipt, ReplyReceipt):  # a sender that lies about success is worse
+            db.record(action.job_id, kind, "failed", f"unexpected receipt {receipt!r}")
+            return "Approved, but the sender returned no receipt, so nothing is confirmed."
+        db.record(action.job_id, "reply", "sent", receipt.message_id)
+        return "Sent to the client on Upwork."
 
     if not isinstance(receipt, Receipt):  # a sender that lies about success is worse
         db.record(action.job_id, "send", "failed", f"unexpected receipt {receipt!r}")
@@ -111,6 +125,7 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
         await update.effective_message.reply_text(
             "gigloop ready.\n"
             "/sweep — run a sweep now\n"
+            "/chat — check client messages now\n"
             "/queue — list pending approvals\n"
             "/status — counts and expiry\n"
             "/expire — drop stale approvals"
@@ -127,6 +142,21 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
         queued = runner(chat_id_for_notify=int(update.effective_chat.id))
         if not queued:
             await update.effective_message.reply_text("Nothing cleared the bar this sweep.")
+            return
+        mark_shown(db, queued)
+        await announce(context.bot, int(update.effective_chat.id), queued)
+
+    async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await guard(update):
+            return
+        runner = context.application.bot_data.get("chat")
+        if runner is None:
+            await update.effective_message.reply_text("No client chat configured.")
+            return
+        await update.effective_message.reply_text("Checking client messages…")
+        queued = runner(chat_id_for_notify=int(update.effective_chat.id))
+        if not queued:
+            await update.effective_message.reply_text("No new client messages.")
             return
         mark_shown(db, queued)
         await announce(context.bot, int(update.effective_chat.id), queued)
@@ -188,6 +218,7 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
                 gate=gate,
                 db=db,
                 sender=context.application.bot_data.get("send_proposal"),
+                reply_sender=context.application.bot_data.get("send_reply"),
                 user_id=int(user_id or 0),
                 shown_text=shown_text,
             )
@@ -196,7 +227,7 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
 
         if verb == "no":
             decision = gate.reject(action_id)
-            db.record(action.job_id, "send", "rejected")
+            db.record(action.job_id, "reply" if action.kind == "reply" else "send", "rejected")
             await query.edit_message_text(
                 "Rejected." if decision.ok else f"Already {decision.status}."
             )
@@ -219,6 +250,7 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
     )
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("sweep", sweep))
+    application.add_handler(CommandHandler("chat", chat))
     application.add_handler(CommandHandler("queue", queue))
     application.add_handler(CommandHandler("status", status))
     application.add_handler(CommandHandler("expire", expire))
@@ -236,6 +268,8 @@ class PollConfig:
     db_path: Path
     chat_id: int
     interval_seconds: float = 75.0
+    # Set when signed in to Upwork: each tick also reads unread client messages.
+    messages: MessageClient | None = None
 
 
 def _screening_block(payload: dict[str, object]) -> str:
@@ -254,6 +288,23 @@ def _screening_block(payload: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+CLIENT_MESSAGE_LIMIT = 1500
+
+
+def _reply_announce_text(action: PendingAction) -> str:
+    """What the human sees for a client message: the message and the drafted reply."""
+    payload = action.payload
+    title = str(payload.get("room_title") or action.job_id)
+    sender = str(payload.get("sender") or "")
+    message = str(payload.get("client_message") or "")
+    if len(message) > CLIENT_MESSAGE_LIMIT:
+        message = message[:CLIENT_MESSAGE_LIMIT] + "\n… (cut for display)"
+    header = f"Client message · {title}".strip()
+    if sender and sender.lower() not in {title.lower(), "client"}:
+        header += f"\nFrom: {sender}"
+    return f"{header}\n\nClient: {message}\n\nYour reply:\n{action.render}"
+
+
 def announce_text(action: PendingAction) -> str:
     """The exact message a queued action is shown in. Pure, so its hash is stable.
 
@@ -261,6 +312,8 @@ def announce_text(action: PendingAction) -> str:
     and any screening questions with their answers. The tap is checked against this
     message, so the human can approve only what they have seen.
     """
+    if action.kind == "reply":
+        return _reply_announce_text(action)
     title = str(action.payload.get("title") or action.job_id)
     url = str(action.payload.get("url") or "")
     score = action.payload.get("score")
@@ -316,8 +369,20 @@ def _tick(config: PollConfig, settings: Settings) -> list[PendingAction]:
             settings=settings,
             chat_id=config.chat_id,
         )
-        mark_shown(db, result.queued)
-        return result.queued
+        queued = list(result.queued)
+        if config.messages is not None:
+            chat_result = run_chat(
+                client=config.messages,
+                db=db,
+                gate=gate,
+                model=config.model,
+                profile=config.profile,
+                settings=settings,
+                chat_id=config.chat_id,
+            )
+            queued.extend(chat_result.queued)
+        mark_shown(db, queued)
+        return queued
     finally:
         db.close()
 

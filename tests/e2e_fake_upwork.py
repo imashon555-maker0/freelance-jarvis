@@ -48,6 +48,7 @@ def main() -> int:
             ["upwork", "dashboard"],
             ["upwork", "search", "--days", "1", "--limit", "5"],
             ["upwork", "sweep", "--days", "1", "--offline", "--chat-id", "1"],
+            ["upwork", "chat", "--offline", "--chat-id", "1"],
         ]
         for args in commands:
             result = subprocess.run(
@@ -66,6 +67,9 @@ def main() -> int:
 
         print(f"\nconfirmed submissions: {fake.confirmed} (must be empty — nothing auto-sends)")
         if fake.confirmed:
+            failures += 1
+        print(f"sent messages: {fake.sent_messages} (must be empty — nothing auto-sends)")
+        if fake.sent_messages:
             failures += 1
 
     print(f"\n{'FAIL' if failures else 'PASS'}: {failures} failing command(s)")

@@ -166,11 +166,22 @@ def job_from_upwork_record(record: dict[str, Any]) -> Job:
     return Job(**{**job.__dict__, "line": line, "url": url})
 
 
+def _tool_error_text(result: Any) -> str | None:
+    """MCP tools report failure with `isError`; read that first, never the prose."""
+    if not isinstance(result, dict) or not result.get("isError"):
+        return None
+    for block in result.get("content") or []:
+        if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
+            return str(block["text"])[:500]
+    return "tool returned isError"
+
+
 class UpworkMcpClient:
     """Thin, explicit wrapper over the tools we actually use."""
 
-    def __init__(self, transport: StreamableHttpTransport) -> None:
+    def __init__(self, transport: StreamableHttpTransport, *, org_uid: str | None = None) -> None:
         self.transport = transport
+        self.org_uid = org_uid
 
     # --- discovery --------------------------------------------------------
     def tools(self) -> list[dict[str, Any]]:
@@ -178,6 +189,13 @@ class UpworkMcpClient:
 
     def _call(self, tool: str, **arguments: Any) -> dict[str, Any]:
         return self.transport.call_tool(tool, arguments)
+
+    def _call_checked(self, tool: str, **arguments: Any) -> dict[str, Any]:
+        raw = self._call(tool, **arguments)
+        error = _tool_error_text(raw)
+        if error:
+            raise RuntimeError(f"{tool} failed: {error}")
+        return raw
 
     def _unwrap(self, result: dict[str, Any]) -> Any:
         """MCP tool results arrive as content blocks; prefer structured content."""
@@ -299,13 +317,88 @@ class UpworkMcpClient:
     def dashboard(self) -> dict[str, Any]:
         return self._unwrap(self._call("get_freelancer_dashboard", action="check"))
 
+    # --- client messages --------------------------------------------------
+    def _org(self, org_uid: str | None) -> str | None:
+        return org_uid or self.org_uid
 
-def _records(payload: Any) -> list[dict[str, Any]]:
+    def list_rooms(
+        self,
+        *,
+        limit: int = 20,
+        unread_only: bool = True,
+        org_uid: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Rooms with unread messages. `get_messages action=list_rooms`."""
+        arguments: dict[str, Any] = {
+            "action": "list_rooms",
+            "params": {"limit": limit, "unread_only": unread_only},
+        }
+        if self._org(org_uid):
+            arguments["org_uid"] = self._org(org_uid)
+        payload = self._unwrap(self._call_checked("get_messages", **arguments))
+        return _records(
+            payload, keys=("rooms", "conversations", "data", "items", "results")
+        )
+
+    def room_messages(
+        self,
+        room_id: str,
+        *,
+        limit: int = 20,
+        org_uid: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Messages in one room, newest first as the server returns them."""
+        arguments: dict[str, Any] = {
+            "action": "list_messages",
+            "params": {"room_id": room_id, "limit": limit},
+        }
+        if self._org(org_uid):
+            arguments["org_uid"] = self._org(org_uid)
+        payload = self._unwrap(self._call_checked("get_messages", **arguments))
+        return _records(
+            payload, keys=("messages", "stories", "data", "items", "results")
+        )
+
+    def send_message(
+        self,
+        room_id: str,
+        message: str,
+        *,
+        org_uid: str | None = None,
+    ) -> dict[str, Any]:
+        """Send one message to an existing room.
+
+        Unlike proposals this is a single write with no draft step, so our approval gate
+        is the only guard. Failures raise; nothing here retries or sends twice.
+        """
+        if len(message) > 10240:
+            raise ValueError("message is capped at 10240 characters by Upwork")
+        arguments: dict[str, Any] = {
+            "action": "send",
+            "params": {"room_id": room_id, "message": message},
+        }
+        if self._org(org_uid):
+            arguments["org_uid"] = self._org(org_uid)
+        raw = self._call_checked("send_message", **arguments)
+        payload = self._unwrap(raw)
+        if isinstance(payload, dict) and (
+            payload.get("error")
+            or payload.get("success") is False
+            or payload.get("status") == "error"
+        ):
+            raise RuntimeError(f"send_message failed: {payload}")
+        return payload if isinstance(payload, dict) else {"raw": payload}
+
+
+def _records(
+    payload: Any,
+    keys: tuple[str, ...] = ("jobs", "results", "items", "data", "proposals", "invitations"),
+) -> list[dict[str, Any]]:
     """Upwork returns records under different keys depending on the tool version."""
     if isinstance(payload, list):
         return [r for r in payload if isinstance(r, dict)]
     if isinstance(payload, dict):
-        for key in ("jobs", "results", "items", "data", "proposals", "invitations"):
+        for key in keys:
             value = payload.get(key)
             if isinstance(value, list):
                 return [r for r in value if isinstance(r, dict)]

@@ -61,6 +61,26 @@ class FakeMcpServer:
         self.confirmed: list[str] = []
         self.drafts: dict[str, dict[str, Any]] = {}
         self.token_requests = 0
+        # Client chat: rooms start with one old and one new client message, newest last.
+        self.rooms: dict[str, list[dict[str, Any]]] = {
+            "room-1": [
+                {
+                    "id": "msg-old",
+                    "sender": "Client",
+                    "text": "Hello, are you available for a small landing page?",
+                    "is_mine": False,
+                    "sent_at": "2026-12-20T10:00:00Z",
+                },
+                {
+                    "id": "msg-1",
+                    "sender": "Client",
+                    "text": "Can you start on Monday? The budget is $300.",
+                    "is_mine": False,
+                    "sent_at": "2026-12-21T09:00:00Z",
+                },
+            ],
+        }
+        self.sent_messages: list[dict[str, str]] = []
 
     # --- lifecycle --------------------------------------------------------
     def __enter__(self) -> FakeMcpServer:
@@ -233,13 +253,15 @@ class FakeMcpServer:
                         {
                             "jsonrpc": "2.0",
                             "id": request_id,
-                            "result": {
-                                "tools": [
-                                    {"name": "find_jobs", "description": "search jobs"},
-                                    {"name": "manage_proposals", "description": "preview"},
-                                    {"name": "confirm_draft", "description": "submit"},
-                                ]
-                            },
+                                                            "result": {
+                                    "tools": [
+                                        {"name": "find_jobs", "description": "search jobs"},
+                                        {"name": "manage_proposals", "description": "preview"},
+                                        {"name": "confirm_draft", "description": "submit"},
+                                        {"name": "get_messages", "description": "rooms and messages"},
+                                        {"name": "send_message", "description": "send a message"},
+                                    ]
+                                },
                         }
                     )
                     return
@@ -313,5 +335,49 @@ class FakeMcpServer:
 
         if name == "get_freelancer_dashboard":
             return {"connects": 42, "invitations": 0, "offers": 0}
+
+        if name == "get_messages":
+            action = args.get("action")
+            params = args.get("params") or {}
+            if action == "list_rooms":
+                rooms = [
+                    {
+                        "id": room_id,
+                        "title": "Landing page job",
+                        "unread": any(not m.get("is_mine") for m in messages),
+                    }
+                    for room_id, messages in self.rooms.items()
+                ]
+                if params.get("unread_only", True):
+                    rooms = [r for r in rooms if r["unread"]]
+                return {"rooms": rooms, "hasMore": False}
+            if action == "list_messages":
+                room_id = str(params.get("room_id") or "")
+                messages = self.rooms.get(room_id)
+                if messages is None:
+                    return {"error": "unknown room"}
+                limit = int(params.get("limit") or 20)
+                # Newest first, as the real server returns them.
+                return {"messages": list(reversed(messages))[:limit], "hasMore": False}
+            return {"error": f"unknown get_messages action {action}"}
+
+        if name == "send_message":
+            params = args.get("params") or {}
+            room_id = str(params.get("room_id") or "")
+            text = str(params.get("message") or "")
+            if args.get("action") != "send":
+                return {"error": f"unknown send_message action {args.get('action')}"}
+            if room_id not in self.rooms:
+                return {"error": "unknown room"}
+            if not text.strip():
+                return {"error": "empty message"}
+            message_id = f"msg-sent-{len(self.sent_messages) + 1}"
+            self.rooms[room_id].append(
+                {"id": message_id, "sender": "Me", "text": text, "is_mine": True}
+            )
+            self.sent_messages.append(
+                {"room_id": room_id, "message": text, "id": message_id}
+            )
+            return {"sent": True, "message_id": message_id}
 
         return {"error": f"unknown tool {name}"}

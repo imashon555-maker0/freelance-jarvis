@@ -169,15 +169,21 @@ def cmd_serve(_args: argparse.Namespace) -> int:
     # bot runs fixtures and refuses to pretend a fixture job was submitted.
     source = Fixtures()
     sender = None
+    reply_sender = None
+    chat_client = None
     if TokenStore(settings.upwork_token_path).load() is not None:
         from .mcp.upwork import UpworkJobSource
-        from .submit import submit_action
+        from .submit import send_reply_action, submit_action
 
         client, _store = _upwork_client(settings)
         source = UpworkJobSource(client, days_posted=1)
+        chat_client = client
 
         def sender(action):  # deliberately replaces the None placeholder
             return submit_action(client=client, action=action, db=db)
+
+        def reply_sender(action):  # sends one approved client reply
+            return send_reply_action(client=client, action=action)
     else:
         print(
             "no Upwork tokens found: /sweep runs fixture jobs and approvals cannot submit.\n"
@@ -199,8 +205,26 @@ def cmd_serve(_args: argparse.Namespace) -> int:
         print(result.summary())
         return result.queued
 
+    def chat(chat_id_for_notify: int):
+        from .chat import run_chat
+
+        result = run_chat(
+            client=chat_client,
+            db=db,
+            gate=gate,
+            model=model,
+            profile=DEFAULT_PROFILE,
+            settings=settings,
+            chat_id=chat_id_for_notify,
+        )
+        print(result.summary())
+        return result.queued
+
     application.bot_data["sweep"] = sweep
     application.bot_data["send_proposal"] = sender
+    if chat_client is not None:
+        application.bot_data["chat"] = chat
+        application.bot_data["send_reply"] = reply_sender
 
     if sender is not None and settings.poll_interval_seconds > 0:
         # The owner is the first allowed id; in a private chat that is also the chat id.
@@ -211,6 +235,7 @@ def cmd_serve(_args: argparse.Namespace) -> int:
             db_path=settings.db_path,
             chat_id=min(settings.allowed_user_ids),
             interval_seconds=float(settings.poll_interval_seconds),
+            messages=chat_client,
         )
     elif settings.poll_interval_seconds <= 0:
         print("POLL_INTERVAL_SECONDS=0: background polling is off; /sweep still works.")
@@ -244,7 +269,7 @@ def _upwork_client(settings: Settings):
     transport = StreamableHttpTransport(
         settings.upwork_mcp_url, token_provider=OAuthTokenProvider(store)
     )
-    return UpworkMcpClient(transport), store
+    return UpworkMcpClient(transport, org_uid=settings.upwork_org_uid), store
 
 
 def cmd_upwork_login(args: argparse.Namespace) -> int:
@@ -311,6 +336,41 @@ def cmd_upwork_search(args: argparse.Namespace) -> int:
             f"{job.id[:20]:20} {score.total:5.2f} {job.posted_minutes_ago:5}m "
             f"{job.client_prior_hires:5}  {job.title[:38]}{note}"
         )
+    return 0
+
+
+def cmd_upwork_chat(args: argparse.Namespace) -> int:
+    from .chat import run_chat
+    from .telegram_bot import announce_text
+
+    settings = Settings.from_env()
+    client, _store = _upwork_client(settings)
+    db = _open_db(settings)
+    gate = ApprovalGate(db, settings.approval_ttl_minutes)
+    model = FakeModel() if args.offline else build_model(settings)
+
+    try:
+        result = run_chat(
+            client=client,
+            db=db,
+            gate=gate,
+            model=model,
+            profile=DEFAULT_PROFILE,
+            settings=settings,
+            chat_id=args.chat_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"chat failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(result.summary())
+    for action in result.queued:
+        print(
+            f"\nqueued reply {action.id} (expires in {settings.approval_ttl_minutes}m; "
+            "no Telegram buttons: use /chat in Telegram to approve)"
+        )
+        print(announce_text(action))
+    print("\nNothing was sent. Approval is required for every reply.")
     return 0
 
 
@@ -396,6 +456,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--days", type=int, default=1)
     p_search.add_argument("--limit", type=int, default=20)
     p_search.set_defaults(func=cmd_upwork_search)
+
+    p_chat = up_sub.add_parser(
+        "chat", help="read client messages; queues reply drafts, sends nothing"
+    )
+    p_chat.add_argument(
+        "--offline", action="store_true", help="use the fake model instead of Ollama"
+    )
+    p_chat.add_argument("--chat-id", type=int, default=0)
+    p_chat.set_defaults(func=cmd_upwork_chat)
 
     p_sweep = up_sub.add_parser(
         "sweep", help="full sweep over live jobs; queues approvals, submits nothing"

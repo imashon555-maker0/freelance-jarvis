@@ -32,10 +32,25 @@ can do instead, honestly.
 Return JSON only, with the key "answers": an array of strings, one per question."""
 
 
+REPLY_PROMPT = """You write a short reply to a client on Upwork, on behalf of the freelancer.
+Rules, all mandatory:
+- 1 to 3 short sentences, in plain words. No greeting paragraph.
+- Use only facts from the profile you are given. Never invent years of experience, a price, a date, availability or a client name.
+- Never promise a fixed price or delivery date unless the profile states it. If the client asks, say you will confirm.
+- Never give contact details off Upwork, and never agree to work or pay outside Upwork.
+- End with a clear next step or one question.
+- Sign with the profile name on its own line.
+Return JSON only, with the key "reply": a string."""
+
+
 class ModelClient(Protocol):
     def draft(self, job: Job, profile: Profile) -> ProposalDraft: ...
 
     def answer(self, job: Job, profile: Profile) -> tuple[str, ...]: ...
+
+    def reply(
+        self, room_title: str, client_message: str, history: tuple[str, ...], profile: Profile
+    ) -> str: ...
 
 
 def _risk_from_brief(job: Job) -> str:
@@ -130,6 +145,29 @@ class OllamaClient:
             return ()
         return tuple(str(item).strip() for item in answers)
 
+    def reply(
+        self, room_title: str, client_message: str, history: tuple[str, ...], profile: Profile
+    ) -> str:
+        user = json.dumps(
+            {
+                "room_title": room_title,
+                "client_message": client_message[:3000],
+                "recent_messages": list(history[-6:]),
+                "profile": {
+                    "name": profile.name,
+                    "headline": profile.headline,
+                    "skills": list(profile.skills),
+                    "samples": [
+                        {"label": s.label, "outcome": s.outcome} for s in profile.samples
+                    ],
+                },
+            },
+            indent=2,
+        )
+        raw = self._chat(REPLY_PROMPT, user)
+        data = json.loads(raw)
+        return str(data.get("reply", "")).strip()
+
 
 def _default_steps(job: Job) -> tuple[str, ...]:
     if job.line == DATA:
@@ -192,6 +230,17 @@ class FakeModel:
             f"My approach: {wedge}. I keep to what the brief asks for and confirm anything "
             "I am unsure about before I start."
             for _ in job.screening_questions
+        )
+
+    def reply(
+        self, room_title: str, client_message: str, history: tuple[str, ...], profile: Profile
+    ) -> str:
+        wedge = next(iter(profile.wedges.values()), "a narrow, checkable scope")
+        return (
+            "Thanks for the message. I can confirm the scope first, so there are no "
+            f"surprises later. My approach: {wedge}. "
+            "Which part would you like me to cover first?\n\n"
+            f"{profile.name}"
         )
 
 

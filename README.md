@@ -201,6 +201,28 @@ window where reply rate is +78%. Each tick runs on its own SQLite connection in 
 thread, so a slow model never freezes the buttons; a failed tick is reported once and the
 loop keeps polling.
 
+## Client chat
+
+The same tick also reads unread client messages. For each unread room it takes the newest
+client message, drafts a short reply from your profile with the local model, and sends
+you one card on Telegram: the client's message and your drafted reply, with **Send** and
+**Cancel** buttons. Nothing goes to the client without your tap.
+
+- **One reply per room per poll.** Older messages and your own messages are treated as
+  history, so the first poll never floods you with old threads and the bot never answers
+  itself.
+- **Drafted from your profile only.** The prompt forbids inventing a price, date or
+  availability, and forbids contact off Upwork. If the model returns an empty reply,
+  nothing is queued and the next poll tries again.
+- **Bound to what you saw.** The card text (client message + reply) is hashed; a tap after
+  any change is refused. A sent reply is a direct MCP write (`send_message action=send`),
+  so the gate is the only guard - there is no draft step on Upwork's side.
+- **`/chat` checks now.** The CLI has `gigloop upwork chat --offline` for the same read
+  without Telegram. Items queued there have no buttons, so use `/chat` in Telegram to
+  approve one.
+- `UPWORK_ORG_UID` in `.env` picks the account to read messages for when the login has
+  more than one.
+
 ## Upwork MCP
 
 The official server at `mcp.upwork.com/mcp`, over OAuth 2.1. Free with any Upwork account.
@@ -252,7 +274,7 @@ To verify the whole client without credentials:
 |---|---|
 | `gigloop/config.py` | Settings from env; rate floor, TTL, quiet hours |
 | `gigloop/models.py` | `Job`, `Profile`, `ScoreBreakdown`, `ProposalDraft`, `PendingAction` |
-| `gigloop/db.py` | SQLite: seen jobs, pending actions, outcomes |
+| `gigloop/db.py` | SQLite: seen jobs, seen client messages, pending actions, outcomes |
 | `gigloop/approval.py` | The gate: content hash, TTL, at-most-once |
 | `gigloop/scoring.py` | Rubric + hard rejects |
 | `gigloop/proposal.py` | Render + lint (the measured proposal rules) |
@@ -260,6 +282,7 @@ To verify the whole client without credentials:
 | `gigloop/llm.py` | Ollama OpenAI-compatible client + offline fake |
 | `gigloop/jobsources.py` | Fixtures, and the Upwork MCP adapter seam |
 | `gigloop/orchestrator.py` | One sweep: fetch → score → draft → lint → queue |
+| `gigloop/chat.py` | Client chat: read unread messages → draft reply → queue for a tap |
 | `gigloop/evals.py` | Rubric evals for proposals and gates |
 | `gigloop/telegram_bot.py` | Telegram surface (lazy import) |
 | `gigloop/mcp/transport.py` | Streamable-HTTP JSON-RPC, session id, SSE parsing |
@@ -286,4 +309,8 @@ MIT — see [LICENSE](LICENSE).
   against the fake server; no live tap has been made. Screening questions are drafted
   from your profile and shown with the proposal for approval, but no live Upwork
   screening question has been read or answered yet.
+- Client chat (`get_messages list_rooms` / `list_messages`, `send_message send`) is
+  tested against the fake server only. The field names in real message records (sender,
+  own-message flag) are read tolerantly; if a live room parses wrong, send the shape and
+  it can be fixed.
 - GUI control is deliberately absent.
