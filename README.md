@@ -183,6 +183,7 @@ pip install -e ".[dev]"
 gigloop demo                  # offline end-to-end: fixtures + fake model, no network
 gigloop lint "path/to/draft.txt"
 gigloop expire
+gigloop work demo-contract --brief-file brief.txt --offline   # build + check a landing page
 gigloop serve                 # Telegram bot; needs the token and your user ID
 ```
 
@@ -222,6 +223,27 @@ you one card on Telegram: the client's message and your drafted reply, with **Se
   approve one.
 - `UPWORK_ORG_UID` in `.env` picks the account to read messages for when the login has
   more than one.
+
+## Job runner (step 2)
+
+`gigloop work <contract_id> --brief-file brief.txt` builds the work for one job in its
+own folder, `work/<contract_id>/`, and checks it. It sends nothing to the client.
+
+1. The local model returns a set of text files as JSON (`index.html`, plus at most two
+   CSS or extra HTML files).
+2. The runner checks every path first, then writes the files. Absolute paths, `..`,
+   hidden names, more than 20 files, a file over 512 KB or over 1 MB in total are refused
+   before anything reaches disk. Files only land inside the job folder.
+3. `check_landing_page` runs: title, viewport meta, 40+ visible words, no lorem ipsum,
+   alt text on every image, local links resolve.
+4. Failed checks go back to the model for another round (3 by default). The runner stops
+   as soon as they pass, or after the last round.
+5. The report shows the files, every check, what was not checked (how the page looks in a
+   real browser; whether the copy matches the brief in meaning), and the exit code is 0
+   only when every check passed.
+
+Only the web line is built for now. Data cleanup and delivery (step 3) are not wired.
+Use `--offline` to run it with the fake model, with no GPU and no network.
 
 ## Upwork MCP
 
@@ -283,6 +305,7 @@ To verify the whole client without credentials:
 | `gigloop/jobsources.py` | Fixtures, and the Upwork MCP adapter seam |
 | `gigloop/orchestrator.py` | One sweep: fetch → score → draft → lint → queue |
 | `gigloop/chat.py` | Client chat: read unread messages → draft reply → queue for a tap |
+| `gigloop/work.py` | Job runner: build a landing page in its own folder → check → fix |
 | `gigloop/evals.py` | Rubric evals for proposals and gates |
 | `gigloop/telegram_bot.py` | Telegram surface (lazy import) |
 | `gigloop/mcp/transport.py` | Streamable-HTTP JSON-RPC, session id, SSE parsing |
@@ -313,4 +336,7 @@ MIT — see [LICENSE](LICENSE).
   tested against the fake server only. The field names in real message records (sender,
   own-message flag) are read tolerantly; if a live room parses wrong, send the shape and
   it can be fixed.
+- The job runner is tested with the fake model only. No real Ollama build has been made,
+  it builds landing pages only (not data cleanup or writing), and nothing delivers the
+  work to a client yet.
 - GUI control is deliberately absent.

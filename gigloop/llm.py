@@ -8,11 +8,12 @@ without a GPU.
 
 from __future__ import annotations
 
+import html
 import json
 import re
 from typing import Protocol
 
-from .models import DATA, WEB, WRITING, Job, Profile, ProposalDraft
+from .models import DATA, WEB, WRITING, Job, Profile, ProposalDraft, WorkBrief
 
 SYSTEM_PROMPT = """You write short freelance proposals. Rules, all mandatory:
 - 100-220 words.
@@ -43,6 +44,17 @@ Rules, all mandatory:
 Return JSON only, with the key "reply": a string."""
 
 
+BUILD_PROMPT = """You build a small static landing page for a freelance client.
+Return JSON only, with the key "files": an object mapping relative file names to file text.
+Rules, all mandatory:
+- Include "index.html". You may add at most two other text files (CSS or extra HTML pages).
+- Plain HTML and CSS only. No build step, no JavaScript required.
+- index.html must have a <title>, a viewport meta tag, at least 40 words of real copy taken from the brief, alt text on every image, and no "lorem ipsum".
+- Every local link must point to a file you also return.
+- Do not invent prices, dates, client names or testimonials that are not in the brief.
+- If failed checks are listed, fix every one of them."""
+
+
 class ModelClient(Protocol):
     def draft(self, job: Job, profile: Profile) -> ProposalDraft: ...
 
@@ -51,6 +63,8 @@ class ModelClient(Protocol):
     def reply(
         self, room_title: str, client_message: str, history: tuple[str, ...], profile: Profile
     ) -> str: ...
+
+    def build(self, brief: WorkBrief, feedback: tuple[str, ...]) -> dict[str, str]: ...
 
 
 def _risk_from_brief(job: Job) -> str:
@@ -168,6 +182,28 @@ class OllamaClient:
         data = json.loads(raw)
         return str(data.get("reply", "")).strip()
 
+    def build(self, brief: WorkBrief, feedback: tuple[str, ...]) -> dict[str, str]:
+        user = json.dumps(
+            {
+                "job_title": brief.title,
+                "job_brief": brief.description[:3000],
+                "service_line": brief.line,
+                "client_messages": list(brief.messages[-6:]),
+                "failed_checks": list(feedback),
+            },
+            indent=2,
+        )
+        raw = self._chat(BUILD_PROMPT, user)
+        data = json.loads(raw)
+        files = data.get("files")
+        if not isinstance(files, dict):
+            return {}
+        return {
+            str(name): content
+            for name, content in files.items()
+            if isinstance(name, str) and isinstance(content, str)
+        }
+
 
 def _default_steps(job: Job) -> tuple[str, ...]:
     if job.line == DATA:
@@ -242,6 +278,57 @@ class FakeModel:
             "Which part would you like me to cover first?\n\n"
             f"{profile.name}"
         )
+
+    def build(self, brief: WorkBrief, feedback: tuple[str, ...]) -> dict[str, str]:
+        heading = html.escape(brief.title.strip() or "Your project")
+        copy = (
+            "You need a simple page that tells visitors what you offer and how to reach you. "
+            "This page keeps the message short and clear: what the service is, who it helps, "
+            "and what happens next. Every section has a clear purpose, and the layout works "
+            "on small screens. Prices and dates stay exactly as the brief gives them; nothing "
+            "is invented. When the brief has more detail, each section can grow without "
+            "breaking the design. Use the link below to open the short contact page."
+        )
+        index = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{heading}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main>
+<h1>{heading}</h1>
+<p>{copy}</p>
+<a href="contact.html">Contact</a>
+</main>
+</body>
+</html>
+"""
+        contact = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Contact — {heading}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main>
+<h1>Contact</h1>
+<p>Send a message on Upwork and we will reply there.</p>
+<p><a href="index.html">Back to the home page</a></p>
+</main>
+</body>
+</html>
+"""
+        css = (
+            "body { margin: 0; font-family: system-ui, sans-serif; line-height: 1.5; "
+            "color: #1b1b1b; background: #fff; }\n"
+            "main { max-width: 40rem; margin: 0 auto; padding: 2rem 1rem; }\n"
+        )
+        return {"index.html": index, "contact.html": contact, "styles.css": css}
 
 
 def build_model(settings, *, offline: bool = False) -> ModelClient:

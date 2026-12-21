@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -260,6 +261,43 @@ def cmd_evals(_args: argparse.Namespace) -> int:
     return 0 if not failed else 1
 
 
+def cmd_work(args: argparse.Namespace) -> int:
+    from .models import WEB, WorkBrief
+    from .work import run_work
+
+    settings = Settings.from_env()
+    brief_path = Path(args.brief_file)
+    if not brief_path.exists():
+        print(f"no such brief file: {brief_path}", file=sys.stderr)
+        return 2
+    description = brief_path.read_text(encoding="utf-8").strip()
+    if not description:
+        print(f"brief file is empty: {brief_path}", file=sys.stderr)
+        return 2
+    contract_id = args.contract_id.strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", contract_id):
+        print(
+            "contract id may contain only letters, digits, dot, dash and underscore",
+            file=sys.stderr,
+        )
+        return 2
+    title = args.title.strip() or next(
+        (line.strip() for line in description.splitlines() if line.strip()), ""
+    )[:120]
+    workspace = Path(args.work_dir) / contract_id
+    brief = WorkBrief(
+        contract_id=contract_id, title=title, description=description, line=WEB
+    )
+    model = FakeModel() if args.offline else build_model(settings)
+    try:
+        result = run_work(brief, model=model, workspace=workspace, rounds=args.rounds)
+    except Exception as exc:  # noqa: BLE001 - show the real reason
+        print(f"work failed: {exc}", file=sys.stderr)
+        return 1
+    print(result.report())
+    return 0 if result.passed else 1
+
+
 def _upwork_client(settings: Settings):
     from .mcp.oauth import OAuthTokenProvider, TokenStore
     from .mcp.transport import StreamableHttpTransport
@@ -433,6 +471,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     serve = sub.add_parser("serve", help="run the Telegram bot")
     serve.set_defaults(func=cmd_serve)
+
+    work = sub.add_parser(
+        "work", help="build and check a landing page in its own folder (sends nothing)"
+    )
+    work.add_argument("contract_id")
+    work.add_argument("--brief-file", required=True, help="text file with the job brief")
+    work.add_argument("--title", default="", help="job title (default: first line of the brief)")
+    work.add_argument("--rounds", type=int, default=3, help="build/check rounds (default 3)")
+    work.add_argument(
+        "--offline", action="store_true", help="use the fake model instead of Ollama"
+    )
+    work.add_argument("--work-dir", default="work", help="where job folders go (default: work)")
+    work.set_defaults(func=cmd_work)
 
     evals = sub.add_parser("evals", help="run the eval suites")
     evals.set_defaults(func=cmd_evals)

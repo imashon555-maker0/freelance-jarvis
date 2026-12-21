@@ -89,6 +89,17 @@ class ProposalDraft:
 
 
 @dataclass(frozen=True)
+class WorkBrief:
+    """What the job runner needs to build a deliverable for one contract."""
+
+    contract_id: str
+    title: str
+    description: str
+    line: str = WEB
+    messages: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class PendingAction:
     id: str
     kind: str

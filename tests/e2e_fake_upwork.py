@@ -43,12 +43,26 @@ def main() -> int:
             "DATA_DIR": str(tmp / "data"),
         }
 
+        brief = tmp / "brief.txt"
+        brief.write_text(
+            "One-page site for a coffee shop\nShow opening hours and a contact link.",
+            encoding="utf-8",
+        )
         commands = [
             ["upwork", "tools"],
             ["upwork", "dashboard"],
             ["upwork", "search", "--days", "1", "--limit", "5"],
             ["upwork", "sweep", "--days", "1", "--offline", "--chat-id", "1"],
             ["upwork", "chat", "--offline", "--chat-id", "1"],
+            [
+                "work",
+                "demo-contract",
+                "--brief-file",
+                str(brief),
+                "--offline",
+                "--work-dir",
+                str(tmp / "work"),
+            ],
         ]
         for args in commands:
             result = subprocess.run(

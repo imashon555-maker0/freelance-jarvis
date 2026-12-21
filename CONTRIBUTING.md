@@ -75,3 +75,5 @@ These are open, and a real contribution would close one:
   approval. No live Upwork screening question has been read or answered yet.
 - Client chat reads rooms and messages and sends an approved reply, tested against the
   fake server only. No live message has been read or sent yet.
+- The job runner builds a landing page and checks it, tested against the fake model
+  only. No real model build yet, and no delivery to a client yet.
