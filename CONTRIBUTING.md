@@ -76,8 +76,10 @@ These are open, and a real contribution would close one:
 - Client chat reads rooms and messages and sends an approved reply, tested against the
   fake server only. No live message has been read or sent yet.
 - The job runner builds a landing page or a CSV cleanup and checks it, tested against
-  the fake model only. No real model build yet, and no delivery to a client yet.
+  the fake model only. No real model build yet.
 - `/work <contract_id>` reads the contract and chat through Upwork MCP and then runs the
   runner, tested against the fake server only. No live contract has been read yet.
-- Delivery (upload link → Submit card → milestone preview + confirm) is tested against
-  the fake server only. No live upload or milestone submission has been made.
+- Delivery (upload link → Submit card → milestone preview + confirm), the upload
+  reminder, the model-drafted client note and the payment-release notice are tested
+  against the fake server and fake model only. No live upload, milestone submission or
+  payment release has been seen yet.

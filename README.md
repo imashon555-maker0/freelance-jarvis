@@ -263,8 +263,8 @@ checks reconcile row counts, columns, blank cells and duplicate rows, and confir
 script writes an output file. The generated script is **never executed** by the runner:
 the report says the script was not run, so a person can run it later if they want to.
 
-Writing and delivery (step 3) are not wired. Use `--offline` to run the runner with the
-fake model, with no GPU and no network.
+Writing is not wired yet. Delivery is step 3: see below. Use `--offline` to run the
+runner with the fake model, with no GPU and no network.
 
 ## Delivery (step 3)
 
@@ -277,16 +277,51 @@ report. Delivery takes two taps, because the official MCP cannot take local file
    link and the files to attach from `work/<contract_id>/`. Nothing is submitted yet.
    The bot then checks `get_upload_status` each tick.
 2. **Files arrive.** The bot retains them with `confirm_attachment_upload` and queues a
-   **Submit milestone** card: the milestone, the uploaded file names, and the exact note
-   to the client. Tap **Submit** to send, or **Cancel** to stop.
+   **Submit milestone** card: the milestone, the uploaded file names, and the note to the
+   client. Tap **Submit** to send, or **Cancel** to stop.
 3. **Tap Submit.** The bot calls `submit_milestones submit` (preview), stores the
    `draft_id`, then calls `confirm_draft type=milestone_submit` once. If Upwork returns
    `action_required` or a `finalize_url`, the bot shows the link and says what remains,
    instead of claiming the milestone was submitted.
 
 Both cards use the same gate as proposals and replies: the tap is bound to the card text
-you saw, a second tap is refused, and a failed confirm is never retried automatically. If
-no active milestone can be found, no card is queued and the report says so.
+you saw (and its stored fields), a second tap is refused, and a failed confirm is never
+retried automatically. If no active milestone can be found, no card is queued and the
+report says so.
+
+- **Upload reminder.** If the files are still not on Upwork 30 minutes after you tap
+  Deliver, the bot sends one reminder with the upload link. It keeps checking until the
+  files arrive or you tap Cancel, and a card that expires does nothing.
+- **Note to client.** The local model writes the note from the attached file names and
+  the check report; the fixed short text is the fallback if the model fails or returns
+  nothing. You always read the note on the Submit card before you tap Submit.
+- **Payment tracking.** Each tick after Submit checks `list_milestones` for the
+  submitted milestone. When the client releases payment, the bot sends one message with
+  the milestone and its Upwork state. `/status` shows pending approvals and each tracked
+  delivery with its last Upwork state.
+
+## Live test on your PC
+
+Do these in order when you are back at your PC. Each step is small on purpose.
+
+1. **Install.** Run the setup exe from the latest Actions run (`GigloopSetup-windows`).
+   Fill `.env` with your Telegram token and owner id. Run `gigloop serve` and send
+   `/start` in Telegram. If the bot answers, Telegram is ready.
+2. **Sign in to Upwork.** Run `gigloop upwork login` and finish the browser step. Run
+   `gigloop upwork tools` and `gigloop upwork dashboard` to check the sign-in.
+3. **Proposals.** Send `/sweep` in Telegram. Pick one card, read the draft and the
+   screening answers, then tap Send or Cancel. Connects are spent on Send.
+4. **Client chat.** Send `/chat` in Telegram. `gigloop serve` also checks chat on each
+   tick, at night too. Read the reply and tap Send or Cancel.
+5. **Build.** Send `/work <contract_id>` in Telegram. Wait for the check report and the
+   Deliver card. Do this on a contract with an active milestone.
+6. **Deliver.** Tap Deliver. Open the upload link on your PC and attach the files from
+   `work/<contract_id>/`. Wait for the Submit card (one tick, up to about 75 seconds).
+   Read the note, then tap Submit.
+7. **Payment.** Send `/status` in Telegram. It shows the milestone state from Upwork.
+   When the client releases payment, the bot sends one message.
+
+If a step gives a wrong result, send the text or the error and the shape can be fixed.
 
 ## Upwork MCP
 
@@ -383,11 +418,12 @@ MIT — see [LICENSE](LICENSE).
   own-message flag) are read tolerantly; if a live room parses wrong, send the shape and
   it can be fixed.
 - The job runner is tested with the fake model only. No real Ollama build has been made,
-  it builds landing pages and CSV cleanups (not writing), and nothing delivers the work
-  to a client yet.
+  and it builds landing pages and CSV cleanups (not writing).
 - Reading a contract and its chat through Upwork MCP is tested against the fake server
   only. The real contract fields (title, description, milestones) and the room lookup
   are parsed tolerantly; `/work` has not been run against a live contract yet.
 - Delivery is tested against the fake server only. The upload link flow, uploaded-file
   metadata, milestone submit preview and `confirm_draft` have not been run live yet.
+  The upload reminder, model-drafted client note and payment-release notice are tested
+  against the fake server and fake model only.
 - GUI control is deliberately absent.

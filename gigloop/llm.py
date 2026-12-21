@@ -67,6 +67,16 @@ Rules, all mandatory:
 - If failed checks are listed, fix every one of them."""
 
 
+DELIVERY_NOTE_PROMPT = """You write a short note to a freelance client when you deliver finished work on Upwork.
+Rules, all mandatory:
+- 1 to 3 short sentences, in plain words. No greeting paragraph.
+- Say the work is ready and name the attached files.
+- If check results are given, mention in one line what was checked. Never claim more than the checks show.
+- Use only facts from the brief you are given. No prices, dates, promises of future work, contact details outside Upwork, or invented client names.
+- End with a clear next step for the client.
+Return JSON only, with the key "note": a string."""
+
+
 class ModelClient(Protocol):
     def draft(self, job: Job, profile: Profile) -> ProposalDraft: ...
 
@@ -77,6 +87,8 @@ class ModelClient(Protocol):
     ) -> str: ...
 
     def build(self, brief: WorkBrief, feedback: tuple[str, ...]) -> dict[str, str]: ...
+
+    def note(self, file_names: tuple[str, ...], check_report: str) -> str: ...
 
 
 def _risk_from_brief(job: Job) -> str:
@@ -217,6 +229,15 @@ class OllamaClient:
             if isinstance(name, str) and isinstance(content, str)
         }
 
+    def note(self, file_names: tuple[str, ...], check_report: str) -> str:
+        user = json.dumps(
+            {"attached_files": list(file_names), "check_results": check_report[:2000]},
+            indent=2,
+        )
+        raw = self._chat(DELIVERY_NOTE_PROMPT, user)
+        data = json.loads(raw)
+        return str(data.get("note", "")).strip()
+
 
 def _default_steps(job: Job) -> tuple[str, ...]:
     if job.line == DATA:
@@ -344,6 +365,13 @@ class FakeModel:
             "main { max-width: 40rem; margin: 0 auto; padding: 2rem 1rem; }\n"
         )
         return {"index.html": index, "contact.html": contact, "styles.css": css}
+
+    def note(self, file_names: tuple[str, ...], check_report: str) -> str:
+        files = ", ".join(name for name in file_names if name) or "the attached files"
+        return (
+            "Hi, the work is ready. The attached files are: "
+            f"{files}. Please take a look and tell me if you want any changes."
+        )
 
 
 CLEANUP_SCRIPT = '''import csv

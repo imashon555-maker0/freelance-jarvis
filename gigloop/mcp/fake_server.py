@@ -335,6 +335,14 @@ class FakeMcpServer:
                 {"file_uid": f"file-{index}", "file_name": name, "status": "ok"}
             )
 
+    def release_milestone(
+        self, contract_id: str, milestone_id: str, state: str = "Paid"
+    ) -> None:
+        """Test helper: act like the client released payment for a milestone."""
+        for item in self.milestones.get(contract_id, []):
+            if item.get("id") == milestone_id:
+                item["state"] = state
+
     # --- tool behaviour ---------------------------------------------------
     def tool_result(self, name: str | None, args: dict[str, Any]) -> dict[str, Any]:
         from datetime import datetime, timedelta, timezone

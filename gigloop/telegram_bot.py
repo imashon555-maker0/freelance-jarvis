@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -22,7 +23,10 @@ from .delivery import (
     DeliveryClient,
     DeliveryReceipt,
     DeliveryStartReceipt,
+    Notice,
     poll_deliveries,
+    poll_status,
+    status_summary,
 )
 from .jobsources import JobSource
 from .llm import ModelClient
@@ -112,6 +116,7 @@ def handle_approval(
                 "task_id": receipt.task_id,
                 "fallback_url": receipt.fallback_url,
                 "upload_state": "waiting",
+                "upload_started_at": time.time(),
             },
         )
         db.record(action.job_id, "delivery", "upload_started", receipt.task_id)
@@ -136,12 +141,17 @@ def handle_approval(
         finalize_url = str(response.get("finalize_url") or response.get("finalizeUrl") or "")
         status = str(response.get("status") or "").lower()
         if finalize_url or status == "action_required":
+            db.update_payload(
+                action.id,
+                {"submit_state": "action_required", "finalize_url": finalize_url},
+            )
             db.record(action.job_id, "delivery", "action_required", finalize_url)
             link = finalize_url or "open the contract on Upwork"
             return (
                 "Milestone sent for review, but one step finishes on Upwork's website: "
                 f"{link}"
             )
+        db.update_payload(action.id, {"submit_state": "submitted"})
         db.record(action.job_id, "delivery", "submitted", receipt.draft_id)
         return "Milestone submitted for client review. Nothing else is sent."
 
@@ -188,7 +198,7 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
             "/chat — check client messages now\n"
             "/work <contract_id> — build the work for a contract\n"
             "/queue — list pending approvals\n"
-            "/status — counts and expiry\n"
+            "/status — pending approvals, deliveries and expiry\n"
             "/expire — drop stale approvals"
         )
 
@@ -287,7 +297,9 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
     async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await guard(update):
             return
-        await update.effective_message.reply_text(f"Pending: {db.pending_count()}")
+        await update.effective_message.reply_text(
+            f"Pending: {db.pending_count()}\n{status_summary(db)}"
+        )
 
     async def expire(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await guard(update):
@@ -491,32 +503,38 @@ def announce_text(action: PendingAction) -> str:
     return f"{header}\n\n{body}"
 
 
-def mark_shown(db: Database, queued: list[PendingAction]) -> None:
+def mark_shown(db: Database, queued: list[PendingAction | Notice]) -> None:
     """Bind each action to the shown text AND its stored fields, before it is sent.
 
     Hashing the payload as well as the text means a field the card does not print (a
     milestone id, a file uid, an answer) cannot change under an already-shown tap.
     """
     for action in queued:
-        db.set_shown_hash(action.id, content_hash(action.payload, announce_text(action)))
+        if isinstance(action, PendingAction):
+            db.set_shown_hash(action.id, content_hash(action.payload, announce_text(action)))
 
 
-async def announce(bot, chat_id: int, queued: list[PendingAction]) -> None:
-    """Deliver each queued draft with its own buttons. Nothing is sent without a tap."""
+async def announce(bot, chat_id: int, queued: list[PendingAction | Notice]) -> None:
+    """Deliver each queued draft with its own buttons, then any plain notices."""
     if not queued:
         return
-    await bot.send_message(chat_id=chat_id, text=f"Queued {len(queued)} for approval.")
-    for action in queued:
+    actions = [item for item in queued if isinstance(item, PendingAction)]
+    notices = [item for item in queued if isinstance(item, Notice)]
+    if actions:
+        await bot.send_message(chat_id=chat_id, text=f"Queued {len(actions)} for approval.")
+    for action in actions:
         await bot.send_message(
             chat_id=chat_id,
             text=announce_text(action),
             reply_markup=approval_keyboard(action.id, action.kind),
         )
+    for notice in notices:
+        await bot.send_message(chat_id=notice.chat_id or chat_id, text=notice.text)
 
 
 def _tick(
     config: PollConfig, settings: Settings, *, sweep: bool = True
-) -> list[PendingAction]:
+) -> list[PendingAction | Notice]:
     """One tick in a worker thread, on its own connection.
 
     A separate SQLite connection is what makes `asyncio.to_thread` safe here: sqlite3
@@ -526,7 +544,7 @@ def _tick(
     db = Database(config.db_path)
     try:
         gate = ApprovalGate(db, ttl_minutes=settings.approval_ttl_minutes)
-        queued: list[PendingAction] = []
+        queued: list[PendingAction | Notice] = []
         if sweep:
             result = run_sweep(
                 source=config.source,
@@ -552,8 +570,15 @@ def _tick(
         if config.deliveries is not None:
             queued.extend(
                 poll_deliveries(
-                    client=config.deliveries, db=db, gate=gate, chat_id=config.chat_id
+                    client=config.deliveries,
+                    db=db,
+                    gate=gate,
+                    chat_id=config.chat_id,
+                    model=config.model,
                 )
+            )
+            queued.extend(
+                poll_status(client=config.deliveries, db=db, chat_id=config.chat_id)
             )
         mark_shown(db, queued)
         return queued
@@ -570,7 +595,7 @@ async def poll_loop(bot, config: PollConfig, settings: Settings) -> None:
     """
     while True:
         awake = not settings.in_quiet_hours(datetime.now().time())
-        if awake or config.messages is not None:
+        if awake or config.messages is not None or config.deliveries is not None:
             try:
                 queued = await asyncio.to_thread(_tick, config, settings, sweep=awake)
             except Exception as exc:  # noqa: BLE001 - a tick must never end the loop

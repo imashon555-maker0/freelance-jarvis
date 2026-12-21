@@ -15,11 +15,15 @@ from gigloop.approval import ApprovalGate
 from gigloop.config import Settings
 from gigloop.db import Database
 from gigloop.delivery import (
+    Notice,
     choose_active,
+    delivery_note,
     parse_milestones,
     poll_deliveries,
+    poll_status,
     propose_delivery,
     start_delivery,
+    status_summary,
     submit_delivery,
     uploaded_files,
 )
@@ -29,10 +33,11 @@ from gigloop.mcp.fake_server import FakeMcpServer
 from gigloop.mcp.oauth import OAuthTokenProvider, TokenStore, login
 from gigloop.mcp.transport import StreamableHttpTransport
 from gigloop.mcp.upwork import UpworkMcpClient
-from gigloop.models import WEB, WorkBrief
+from gigloop.models import WEB, PendingAction, WorkBrief
 from gigloop.submit import SubmitError
 from gigloop.telegram_bot import (
     PollConfig,
+    announce,
     announce_text,
     handle_approval,
     mark_shown,
@@ -238,6 +243,9 @@ def test_submit_tap_previews_then_confirms_and_a_second_tap_is_refused(
     )
 
     assert message == "Milestone submitted for client review. Nothing else is sent."
+    stored_submit = db.get_pending(submit.id)
+    assert stored_submit is not None
+    assert stored_submit.payload["submit_state"] == "submitted"
     assert fake.submitted_milestones == ["milestone-draft-1"]
     draft = fake.milestone_drafts["milestone-draft-1"]
     assert draft["milestone_id"] == "milestone-1"
@@ -279,6 +287,9 @@ def test_a_website_step_is_shown_instead_of_claiming_success(
 
     assert "https://upwork.test/finish" in message
     assert "finishes on Upwork's website" in message
+    stored_submit = db.get_pending(submit.id)
+    assert stored_submit is not None
+    assert stored_submit.payload["submit_state"] == "action_required"
     assert fake.submitted_milestones == []  # not counted as submitted
     row = db.conn.execute(
         "SELECT result FROM outcomes WHERE kind = 'delivery' ORDER BY id DESC"
@@ -383,6 +394,210 @@ def test_milestone_and_upload_shapes_are_read_tolerantly() -> None:
     assert uploaded_files(ready) == (["f1"], ["index.html"])
 
 
+def test_one_upload_reminder_is_sent_after_thirty_minutes(
+    signed_in, tmp_path: Path
+) -> None:
+    fake, client = signed_in
+    db, gate, action = _delivery_card(client, tmp_path)
+    handle_approval(
+        action=action,
+        gate=gate,
+        db=db,
+        sender=None,
+        delivery_start_sender=lambda a: start_delivery(client=client, action=a),
+        user_id=42,
+        shown_text=_shown(db, action),
+    )
+    stored = db.get_pending(action.id)
+    assert stored is not None
+    started = float(stored.payload["upload_started_at"])
+
+    assert poll_deliveries(client=client, db=db, gate=gate, chat_id=42, now=started + 1799) == []
+
+    items = poll_deliveries(client=client, db=db, gate=gate, chat_id=42, now=started + 1801)
+
+    assert len(items) == 1
+    notice = items[0]
+    assert isinstance(notice, Notice)
+    assert notice.chat_id == 42
+    assert "Reminder: the files are not on Upwork yet." in notice.text
+    assert "https://upwork.test/upload/task-1" in notice.text
+    assert "Files: contact.html, index.html, styles.css" in notice.text
+    assert poll_deliveries(client=client, db=db, gate=gate, chat_id=42, now=started + 5000) == []
+    assert fake.confirmed_uploads == []
+    assert fake.submitted_milestones == []
+
+
+def test_no_reminder_after_the_files_arrive(signed_in, tmp_path: Path) -> None:
+    fake, client = signed_in
+    db, gate, action = _delivery_card(client, tmp_path)
+    handle_approval(
+        action=action,
+        gate=gate,
+        db=db,
+        sender=None,
+        delivery_start_sender=lambda a: start_delivery(client=client, action=a),
+        user_id=42,
+        shown_text=_shown(db, action),
+    )
+    stored = db.get_pending(action.id)
+    assert stored is not None
+    started = float(stored.payload["upload_started_at"])
+    fake.complete_upload("task-1", ["index.html"])
+
+    items = poll_deliveries(client=client, db=db, gate=gate, chat_id=42, now=started + 9000)
+
+    assert [item.kind for item in items if not isinstance(item, Notice)] == ["delivery_submit"]
+    assert not any(isinstance(item, Notice) for item in items)
+
+
+class NoteModel:
+    def __init__(self, text: str = "", error: Exception | None = None) -> None:
+        self.text = text
+        self.error = error
+        self.seen: list[tuple[tuple[str, ...], str]] = []
+
+    def note(self, file_names: tuple[str, ...], check_report: str) -> str:
+        self.seen.append((file_names, check_report))
+        if self.error is not None:
+            raise self.error
+        return self.text
+
+
+def _waiting_upload(fake, client, tmp_path: Path):
+    db, gate, action = _delivery_card(client, tmp_path)
+    handle_approval(
+        action=action,
+        gate=gate,
+        db=db,
+        sender=None,
+        delivery_start_sender=lambda a: start_delivery(client=client, action=a),
+        user_id=42,
+        shown_text=_shown(db, action),
+    )
+    fake.complete_upload("task-1", ["index.html", "styles.css", "contact.html"])
+    return db, gate
+
+
+def test_the_client_note_comes_from_the_local_model(signed_in, tmp_path: Path) -> None:
+    fake, client = signed_in
+    db, gate = _waiting_upload(fake, client, tmp_path)
+    model = NoteModel("Hi, the page is ready.  Open index.html on your phone and tell me what to change.")
+
+    items = poll_deliveries(
+        client=client, db=db, gate=gate, chat_id=42, model=model
+    )
+
+    submit = items[0]
+    assert isinstance(submit, PendingAction)
+    assert submit.render == (
+        "Hi, the page is ready. Open index.html on your phone and tell me what to change."
+    )
+    assert "Note to client:\n" + submit.render in announce_text(submit)
+    files, report = model.seen[0]
+    assert files == ("index.html", "styles.css", "contact.html")
+    assert "Checks passed" in report
+
+
+def test_a_failed_or_empty_model_note_falls_back_to_the_fixed_text(
+    signed_in, tmp_path: Path
+) -> None:
+    fake, client = signed_in
+    db, gate = _waiting_upload(fake, client, tmp_path)
+    model = NoteModel(error=RuntimeError("model is down"))
+
+    items = poll_deliveries(client=client, db=db, gate=gate, chat_id=42, model=model)
+
+    submit = items[0]
+    assert isinstance(submit, PendingAction)
+    assert submit.render == delivery_note(["index.html", "styles.css", "contact.html"])
+    row = db.conn.execute(
+        "SELECT result, detail FROM outcomes WHERE kind = 'delivery' "
+        "AND result = 'note_fallback'"
+    ).fetchone()
+    assert row is not None and "model is down" in row["detail"]
+
+
+def test_empty_model_note_falls_back_to_the_fixed_text(signed_in, tmp_path: Path) -> None:
+    fake, client = signed_in
+    db, gate = _waiting_upload(fake, client, tmp_path)
+
+    items = poll_deliveries(
+        client=client, db=db, gate=gate, chat_id=42, model=NoteModel("   ")
+    )
+
+    submit = items[0]
+    assert isinstance(submit, PendingAction)
+    assert submit.render == delivery_note(["index.html", "styles.css", "contact.html"])
+
+
+def _submitted(fake, client, tmp_path: Path):
+    db, gate, submit = _ready_to_submit(fake, client, tmp_path)
+    handle_approval(
+        action=submit,
+        gate=gate,
+        db=db,
+        sender=None,
+        delivery_submit_sender=lambda a: submit_delivery(client=client, action=a, db=db),
+        user_id=42,
+        shown_text=_shown(db, submit),
+    )
+    return db, submit
+
+
+def test_payment_release_sends_one_notice_and_shows_in_status(
+    signed_in, tmp_path: Path
+) -> None:
+    fake, client = signed_in
+    db, _submit = _submitted(fake, client, tmp_path)
+
+    assert poll_status(client=client, db=db, chat_id=42) == []
+    assert "Upwork: Active" in status_summary(db)
+
+    fake.release_milestone("contract-1", "milestone-1", "Paid")
+    notices = poll_status(client=client, db=db, chat_id=42)
+
+    assert len(notices) == 1
+    assert notices[0].chat_id == 42
+    assert "Payment released: Landing page ($375.00) on contract contract-1." in notices[0].text
+    assert "Upwork state: Paid." in notices[0].text
+    assert poll_status(client=client, db=db, chat_id=42) == []
+    summary = status_summary(db)
+    assert "- contract-1 · Landing page ($375.00): submitted · Upwork: Paid" in summary
+    row = db.conn.execute(
+        "SELECT result FROM outcomes WHERE kind = 'delivery' AND result = 'payment_released'"
+    ).fetchone()
+    assert row is not None
+
+
+def test_status_check_failure_is_recorded_and_not_notified(
+    signed_in, tmp_path: Path
+) -> None:
+    fake, client = signed_in
+    db, _submit = _submitted(fake, client, tmp_path)
+
+    def down(_contract_id: str):
+        raise httpx.ConnectError("network down")
+
+    client.list_milestones = down
+
+    assert poll_status(client=client, db=db, chat_id=42) == []
+    row = db.conn.execute(
+        "SELECT detail FROM outcomes WHERE kind = 'delivery' "
+        "AND result = 'status_check_failed'"
+    ).fetchone()
+    assert row is not None and "network down" in row["detail"]
+    assert (
+        "- contract-1 · Landing page ($375.00): submitted · Upwork: not checked yet"
+        in status_summary(db)
+    )
+
+
+def test_status_summary_is_empty_with_no_deliveries(tmp_path: Path) -> None:
+    db = Database(tmp_path / "gigloop.db")
+    assert status_summary(db) == "Deliveries: none tracked."
+
+
 class FakeBot:
     def __init__(self) -> None:
         self.sent: list[dict[str, object]] = []
@@ -391,6 +606,14 @@ class FakeBot:
         self.sent.append(
             {"chat_id": chat_id, "text": text, "buttons": reply_markup is not None}
         )
+
+
+def test_announce_sends_a_notice_without_buttons() -> None:
+    bot = FakeBot()
+
+    asyncio.run(announce(bot, 42, [Notice(chat_id=42, text="hello notice")]))
+
+    assert bot.sent == [{"chat_id": 42, "text": "hello notice", "buttons": False}]
 
 
 class NoJobs:
