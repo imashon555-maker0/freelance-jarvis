@@ -28,6 +28,77 @@ This README is how the code works.
 11. **Track** the submitted milestone; the bot sends one message when the client
     releases payment.
 
+## How it works
+
+One process, `gigloop serve`, does the work. It runs the Telegram bot and a background
+loop. Every `POLL_INTERVAL_SECONDS` (75s by default) the loop runs one **tick** in a
+worker thread on its own SQLite connection. One tick does four things:
+
+1. **Find jobs** (paused during quiet hours). Fetch, reject traps, score, draft, lint,
+   and queue each passing job.
+2. **Read client chat.** Find unread rooms, take the newest client message, draft a
+   reply, and queue it.
+3. **Check waiting uploads.** Read the upload status of every Deliver card you tapped.
+4. **Check submitted milestones.** Read the milestone state from Upwork. Send one
+   message when the client releases payment.
+
+The Telegram commands run the same parts on demand: `/sweep`, `/chat`, `/work`,
+`/queue`, `/status`, `/expire`.
+
+### From one job to one proposal
+
+1. **Fetch.** `gigloop serve` uses live Upwork jobs through the official Upwork MCP
+   server when you are signed in. It uses fixtures when you are not.
+2. **Reject and score.** Hard traps (unpaid tests, off-platform contact, a rate under
+   your floor) are rejected first. The rest get a 1–5 rubric score. Anything under the
+   threshold is dropped.
+3. **Draft and lint.** The local model (Ollama) writes the proposal and one answer per
+   screening question from your profile. A draft that fails the linter never reaches
+   your phone.
+4. **Queue and ask.** The bot stores the draft as a pending action in SQLite and sends
+   you a Telegram card with the text, the bid, the budget and the screening answers.
+5. **Tap.** `✅ Send` checks your user id, the TTL and the card text, marks the action
+   approved once, calls Upwork `manage_proposals create` (preview), then calls
+   `confirm_draft` once. Any other result sends nothing.
+
+### Client chat, build, deliver, get paid
+
+- **Client chat.** Each tick reads unread rooms through Upwork MCP. It skips messages
+  already seen and its own messages. The model drafts a short reply. You see the
+  client's message and the reply, and a tap calls `send_message`.
+- **Build.** `/work <contract_id>` reads the contract and its chat, builds the brief,
+  and asks the model for the files of a landing page or a CSV cleanup. The runner
+  writes the files only inside `work/<contract_id>/`, runs the checks for that line,
+  and sends failed checks back to the model for another round (3 by default). The
+  generated `clean.py` is never run.
+- **Deliver.** A passing build with an active milestone queues a **Deliver work** card.
+  Tap **Deliver**: the bot starts an upload and sends you the upload link. You open
+  the link and attach the files from `work/<contract_id>/`. When the files arrive, the
+  bot confirms them with Upwork and queues a **Submit milestone** card. The model
+  drafts the note to the client. Tap **Submit**: the bot previews the submission, then
+  confirms the draft once. If Upwork asks for a step on its website, the bot sends that
+  link and does not claim success.
+- **Get paid.** After Submit, each tick reads the milestone state. When the client
+  releases payment, the bot sends one message. `/status` shows pending approvals and
+  each tracked delivery.
+
+### Where your data lives
+
+- `.env` — your Telegram token, user id and settings. Git ignores it.
+- `data/upwork_tokens.json` — the Upwork login, readable only by your user account.
+- `gigloop.db` (or `DB_PATH`) — SQLite: seen jobs, seen client messages, pending
+  actions and outcomes.
+- `work/<contract_id>/` — the built files and the client's input CSV.
+
+### What the code can never do
+
+- Send a proposal, a client message or a delivery without an approval tap.
+- Send the same action twice, or retry a failed confirm by itself.
+- Submit a draft you did not see, or one that changed after you saw it.
+- Write files outside the job folder, or run model-written code.
+- Control a browser on upwork.com. `mcp.upwork.com/mcp` is the only path to Upwork.
+  The upload link is the one page you open yourself.
+
 ## Why the gate is built the way it is
 
 - **Content hash.** The approval is bound to the exact text you were shown, and that
