@@ -92,6 +92,22 @@ class FakeMcpServer:
             },
         }
         self.contract_rooms: dict[str, str] = {"contract-1": "room-1"}
+        self.milestones: dict[str, list[dict[str, Any]]] = {
+            "contract-1": [
+                {
+                    "id": "milestone-1",
+                    "title": "Landing page",
+                    "state": "Active",
+                    "depositAmount": {"displayValue": "$375.00"},
+                }
+            ]
+        }
+        self.uploads: dict[str, list[dict[str, str]]] = {}
+        self.confirmed_uploads: list[list[str]] = []
+        self.milestone_drafts: dict[str, dict[str, Any]] = {}
+        self.submitted_milestones: list[str] = []
+        # Test hook: when set, confirming a milestone draft returns this instead.
+        self.milestone_confirm_result: dict[str, Any] | None = None
 
     # --- lifecycle --------------------------------------------------------
     def __enter__(self) -> FakeMcpServer:
@@ -311,6 +327,14 @@ class FakeMcpServer:
             self.server.shutdown()
             self.server.server_close()
 
+    def complete_upload(self, task_id: str, names: list[str]) -> None:
+        """Test helper: act like the person finished uploading these files."""
+        files = self.uploads[task_id]
+        for index, name in enumerate(names, start=1):
+            files.append(
+                {"file_uid": f"file-{index}", "file_name": name, "status": "ok"}
+            )
+
     # --- tool behaviour ---------------------------------------------------
     def tool_result(self, name: str | None, args: dict[str, Any]) -> dict[str, Any]:
         from datetime import datetime, timedelta, timezone
@@ -336,11 +360,64 @@ class FakeMcpServer:
             return {"preview": True, "draft_id": draft_id, "connects_cost": 12}
 
         if name == "confirm_draft":
-            draft_id = str(args.get("draft_id"))
+            params = args.get("params") or {}
+            draft_id = str(params.get("draft_id") or args.get("draft_id") or "")
+            if draft_id in self.milestone_drafts:
+                if self.milestone_confirm_result is not None:
+                    return self.milestone_confirm_result
+                self.submitted_milestones.append(draft_id)
+                return {"submitted": True, "draft_id": draft_id}
             if draft_id not in self.drafts:
                 return {"error": "unknown draft_id"}
             self.confirmed.append(draft_id)
             return {"submitted": True, "draft_id": draft_id}
+
+        if name == "list_milestones":
+            contract_id = str((args.get("params") or {}).get("contract_id") or "")
+            return {"milestones": list(self.milestones.get(contract_id, []))}
+
+        if name == "start_attachment_upload":
+            params = args.get("params") or {}
+            if params.get("context") != "milestones":
+                return {"error": "unsupported upload context"}
+            task_id = f"task-{len(self.uploads) + 1}"
+            self.uploads[task_id] = []
+            return {
+                "task_id": task_id,
+                "fallback_url": f"https://upwork.test/upload/{task_id}",
+                "status": "pending",
+            }
+
+        if name == "get_upload_status":
+            task_id = str((args.get("params") or {}).get("task_id") or "")
+            files = self.uploads.get(task_id)
+            if files is None:
+                return {"status": "expired", "files": []}
+            return {
+                "task_id": task_id,
+                "status": "ok" if files else "pending",
+                "files": files,
+            }
+
+        if name == "confirm_attachment_upload":
+            params = args.get("params") or {}
+            file_ids = params.get("file_ids") or []
+            if params.get("context") != "milestones" or not file_ids:
+                return {"error": "bad confirm request"}
+            self.confirmed_uploads.append([str(uid) for uid in file_ids])
+            return {"confirmed": True, "file_uids": file_ids}
+
+        if name == "submit_milestones":
+            params = args.get("params") or {}
+            if args.get("action") != "submit":
+                return {"error": f"unknown submit_milestones action {args.get('action')}"}
+            draft_id = f"milestone-draft-{len(self.milestone_drafts) + 1}"
+            self.milestone_drafts[draft_id] = {
+                "milestone_id": str(params.get("milestone_id") or ""),
+                "message": str(params.get("message") or ""),
+                "attachments": list(params.get("attachments") or []),
+            }
+            return {"preview": True, "draft_id": draft_id, "type": "milestone_submit"}
 
         if name == "list_freelancer_proposals":
             return {"invitations": []}

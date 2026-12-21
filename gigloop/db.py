@@ -54,6 +54,21 @@ CREATE TABLE IF NOT EXISTS seen_messages (
 """
 
 
+def _action_from_row(row: sqlite3.Row) -> PendingAction:
+    return PendingAction(
+        id=row["id"],
+        kind=row["kind"],
+        job_id=row["job_id"],
+        chat_id=row["chat_id"],
+        render=row["render"],
+        content_hash=row["content_hash"],
+        created_at=row["created_at"],
+        expires_at=row["expires_at"],
+        payload=_load_payload(row["payload"]),
+        status=row["status"],
+    )
+
+
 def _load_payload(raw: str | None) -> dict[str, object]:
     """Stored payloads are JSON text; a corrupt one must not break the gate."""
     try:
@@ -155,18 +170,16 @@ class Database:
         ).fetchone()
         if row is None:
             return None
-        return PendingAction(
-            id=row["id"],
-            kind=row["kind"],
-            job_id=row["job_id"],
-            chat_id=row["chat_id"],
-            render=row["render"],
-            content_hash=row["content_hash"],
-            created_at=row["created_at"],
-            expires_at=row["expires_at"],
-            payload=_load_payload(row["payload"]),
-            status=row["status"],
-        )
+        return _action_from_row(row)
+
+    def actions_with_status(self, kind: str, status: str) -> list[PendingAction]:
+        """All actions of one kind in one state, oldest first (delivery upload polling)."""
+        rows = self.conn.execute(
+            "SELECT * FROM pending_actions WHERE kind = ? AND status = ? "
+            "ORDER BY created_at",
+            (kind, status),
+        ).fetchall()
+        return [_action_from_row(row) for row in rows]
 
     def update_payload(self, action_id: str, patch: dict[str, object]) -> bool:
         """Merge into the stored payload (the post-approval draft_id lives here).

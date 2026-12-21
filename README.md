@@ -266,6 +266,28 @@ the report says the script was not run, so a person can run it later if they wan
 Writing and delivery (step 3) are not wired. Use `--offline` to run the runner with the
 fake model, with no GPU and no network.
 
+## Delivery (step 3)
+
+When `/work` finishes a passing build and the contract has an active milestone, the bot
+queues a **Deliver work** card on Telegram: the milestone, the files and the full check
+report. Delivery takes two taps, because the official MCP cannot take local file bytes
+(`start_attachment_upload` returns a link that the person opens in a browser):
+
+1. **Tap Deliver.** The bot opens a milestone upload session and sends you the upload
+   link and the files to attach from `work/<contract_id>/`. Nothing is submitted yet.
+   The bot then checks `get_upload_status` each tick.
+2. **Files arrive.** The bot retains them with `confirm_attachment_upload` and queues a
+   **Submit milestone** card: the milestone, the uploaded file names, and the exact note
+   to the client. Tap **Submit** to send, or **Cancel** to stop.
+3. **Tap Submit.** The bot calls `submit_milestones submit` (preview), stores the
+   `draft_id`, then calls `confirm_draft type=milestone_submit` once. If Upwork returns
+   `action_required` or a `finalize_url`, the bot shows the link and says what remains,
+   instead of claiming the milestone was submitted.
+
+Both cards use the same gate as proposals and replies: the tap is bound to the card text
+you saw, a second tap is refused, and a failed confirm is never retried automatically. If
+no active milestone can be found, no card is queued and the report says so.
+
 ## Upwork MCP
 
 The official server at `mcp.upwork.com/mcp`, over OAuth 2.1. Free with any Upwork account.
@@ -329,6 +351,7 @@ To verify the whole client without credentials:
 | `gigloop/chat.py` | Client chat: read unread messages → draft reply → queue for a tap |
 | `gigloop/work.py` | Job runner: build a page or CSV cleanup in its own folder → check → fix |
 | `gigloop/contract.py` | Brief from an Upwork contract and its chat, then run the job runner |
+| `gigloop/delivery.py` | Deliver card → upload link → Submit card → milestone preview + confirm |
 | `gigloop/evals.py` | Rubric evals for proposals and gates |
 | `gigloop/telegram_bot.py` | Telegram surface (lazy import) |
 | `gigloop/mcp/transport.py` | Streamable-HTTP JSON-RPC, session id, SSE parsing |
@@ -365,4 +388,6 @@ MIT — see [LICENSE](LICENSE).
 - Reading a contract and its chat through Upwork MCP is tested against the fake server
   only. The real contract fields (title, description, milestones) and the room lookup
   are parsed tolerantly; `/work` has not been run against a live contract yet.
+- Delivery is tested against the fake server only. The upload link flow, uploaded-file
+  metadata, milestone submit preview and `confirm_draft` have not been run live yet.
 - GUI control is deliberately absent.

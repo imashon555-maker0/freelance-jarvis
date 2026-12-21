@@ -138,6 +138,7 @@ def test_cli_upwork_work_offline(signed_in, tmp_path: Path, monkeypatch, capsys)
     )
     monkeypatch.setenv("UPWORK_MCP_URL", fake.mcp_url)
     monkeypatch.setenv("UPWORK_TOKEN_PATH", str(token_path))
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "cli.db"))
 
     code = main(
         ["upwork", "work", "contract-1", "--offline", "--work-dir", str(tmp_path / "work")]
@@ -146,8 +147,10 @@ def test_cli_upwork_work_offline(signed_in, tmp_path: Path, monkeypatch, capsys)
     assert code == 0
     out = capsys.readouterr().out
     assert "Checks passed. Nothing was sent to the client." in out
+    assert "Delivery card queued" in out
     assert (tmp_path / "work" / "contract-1" / "index.html").exists()
     assert fake.sent_messages == []
+    assert fake.submitted_milestones == []
 
 
 def test_cli_upwork_work_data_needs_an_input_file(

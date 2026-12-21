@@ -79,3 +79,5 @@ These are open, and a real contribution would close one:
   the fake model only. No real model build yet, and no delivery to a client yet.
 - `/work <contract_id>` reads the contract and chat through Upwork MCP and then runs the
   runner, tested against the fake server only. No live contract has been read yet.
+- Delivery (upload link → Submit card → milestone preview + confirm) is tested against
+  the fake server only. No live upload or milestone submission has been made.

@@ -13,11 +13,17 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from .approval import ApprovalGate, text_hash
+from .approval import ApprovalGate, content_hash
 from .chat import MessageClient, run_chat
 from .config import Settings
 from .contract import CONTRACT_ID
 from .db import Database
+from .delivery import (
+    DeliveryClient,
+    DeliveryReceipt,
+    DeliveryStartReceipt,
+    poll_deliveries,
+)
 from .jobsources import JobSource
 from .llm import ModelClient
 from .models import PendingAction, Profile
@@ -35,6 +41,8 @@ def handle_approval(
     owner_id: int | None = None,
     shown_text: str | None = None,
     reply_sender=None,  # Callable[[PendingAction], ReplyReceipt] | None
+    delivery_start_sender=None,  # Callable[[PendingAction], DeliveryStartReceipt] | None
+    delivery_submit_sender=None,  # Callable[[PendingAction], DeliveryReceipt] | None
 ) -> str:
     """The whole outcome of one tap: approve, submit, and say exactly what happened.
 
@@ -54,7 +62,7 @@ def handle_approval(
 
     decision = gate.approve(
         action.id,
-        text_hash(shown_text),
+        content_hash(action.payload, shown_text),
         user_id=user_id,
         owner_id=action.chat_id if owner_id is None else owner_id,
     )
@@ -62,8 +70,16 @@ def handle_approval(
         return f"Not sent: {decision.reason}"
 
     is_reply = action.kind == "reply"
-    kind = "reply" if is_reply else "send"
-    chosen = reply_sender if is_reply else sender
+    is_delivery = action.kind in {"delivery", "delivery_submit"}
+    kind = "reply" if is_reply else ("delivery" if is_delivery else "send")
+    if is_reply:
+        chosen = reply_sender
+    elif action.kind == "delivery":
+        chosen = delivery_start_sender
+    elif action.kind == "delivery_submit":
+        chosen = delivery_submit_sender
+    else:
+        chosen = sender
     if chosen is None:
         db.record(action.job_id, kind, "no_client", "approved with no client configured")
         return "Approved, but no Upwork client is configured, so nothing was sent."
@@ -72,7 +88,7 @@ def handle_approval(
         receipt = chosen(action)
     except SubmitError as exc:
         db.record(action.job_id, kind, "failed", str(exc))
-        if is_reply:
+        if is_reply or is_delivery:
             return f"Approved, but not sent ({exc.stage}): {exc}"
         return f"Approved, but not submitted ({exc.stage}): {exc}"
     except Exception as exc:  # noqa: BLE001 - the human needs the real reason
@@ -85,6 +101,49 @@ def handle_approval(
             return "Approved, but the sender returned no receipt, so nothing is confirmed."
         db.record(action.job_id, "reply", "sent", receipt.message_id)
         return "Sent to the client on Upwork."
+
+    if action.kind == "delivery":
+        if not isinstance(receipt, DeliveryStartReceipt):
+            db.record(action.job_id, kind, "failed", f"unexpected receipt {receipt!r}")
+            return "Approved, but the sender returned no receipt, so nothing is confirmed."
+        db.update_payload(
+            action.id,
+            {
+                "task_id": receipt.task_id,
+                "fallback_url": receipt.fallback_url,
+                "upload_state": "waiting",
+            },
+        )
+        db.record(action.job_id, "delivery", "upload_started", receipt.task_id)
+        files = action.payload.get("files")
+        names = ", ".join(str(item) for item in files) if isinstance(files, list) else ""
+        if receipt.fallback_url:
+            return (
+                "Upload started on Upwork. Open this link and attach the files:\n"
+                f"{receipt.fallback_url}\nFiles: {names}\n"
+                "I will check when they arrive, then ask you to tap Submit milestone."
+            )
+        return (
+            "Upload started on Upwork, but no upload link came back. Open the contract "
+            f"workroom on Upwork and attach: {names}. I will check for the files."
+        )
+
+    if action.kind == "delivery_submit":
+        if not isinstance(receipt, DeliveryReceipt):
+            db.record(action.job_id, kind, "failed", f"unexpected receipt {receipt!r}")
+            return "Approved, but the sender returned no receipt, so nothing is confirmed."
+        response = receipt.response if isinstance(receipt.response, dict) else {}
+        finalize_url = str(response.get("finalize_url") or response.get("finalizeUrl") or "")
+        status = str(response.get("status") or "").lower()
+        if finalize_url or status == "action_required":
+            db.record(action.job_id, "delivery", "action_required", finalize_url)
+            link = finalize_url or "open the contract on Upwork"
+            return (
+                "Milestone sent for review, but one step finishes on Upwork's website: "
+                f"{link}"
+            )
+        db.record(action.job_id, "delivery", "submitted", receipt.draft_id)
+        return "Milestone submitted for client review. Nothing else is sent."
 
     if not isinstance(receipt, Receipt):  # a sender that lies about success is worse
         db.record(action.job_id, "send", "failed", f"unexpected receipt {receipt!r}")
@@ -192,8 +251,11 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
         await update.effective_message.reply_text(
             "Reading the contract and building. This can take a few minutes."
         )
+        chat_id = int(update.effective_chat.id)
         try:
-            result = await asyncio.to_thread(runner, contract_id, line)
+            result, delivery, note = await asyncio.to_thread(
+                runner, contract_id, line, chat_id
+            )
         except Exception as exc:  # noqa: BLE001 - show the real reason
             await update.effective_message.reply_text(f"Work failed: {exc}")
             return
@@ -201,6 +263,11 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
         if len(report) > 4000:
             report = report[:3990] + "\n… (cut)"
         await update.effective_message.reply_text(report)
+        if delivery is not None:
+            mark_shown(db, [delivery])
+            await announce(context.bot, chat_id, [delivery])
+        elif result.passed and note:
+            await update.effective_message.reply_text(note)
 
     async def queue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await guard(update):
@@ -260,6 +327,8 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
                 db=db,
                 sender=context.application.bot_data.get("send_proposal"),
                 reply_sender=context.application.bot_data.get("send_reply"),
+                delivery_start_sender=context.application.bot_data.get("send_delivery_start"),
+                delivery_submit_sender=context.application.bot_data.get("send_delivery_submit"),
                 user_id=int(user_id or 0),
                 shown_text=shown_text,
             )
@@ -268,7 +337,13 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
 
         if verb == "no":
             decision = gate.reject(action_id)
-            db.record(action.job_id, "reply" if action.kind == "reply" else "send", "rejected")
+            if action.kind == "reply":
+                rejected_kind = "reply"
+            elif action.kind in {"delivery", "delivery_submit"}:
+                rejected_kind = "delivery"
+            else:
+                rejected_kind = "send"
+            db.record(action.job_id, rejected_kind, "rejected")
             await query.edit_message_text(
                 "Rejected." if decision.ok else f"Already {decision.status}."
             )
@@ -312,6 +387,8 @@ class PollConfig:
     interval_seconds: float = 75.0
     # Set when signed in to Upwork: each tick also reads unread client messages.
     messages: MessageClient | None = None
+    # Set when signed in to Upwork: each tick also checks waiting uploads.
+    deliveries: DeliveryClient | None = None
 
 
 def _screening_block(payload: dict[str, object]) -> str:
@@ -347,6 +424,42 @@ def _reply_announce_text(action: PendingAction) -> str:
     return f"{header}\n\nClient: {message}\n\nYour reply:\n{action.render}"
 
 
+def _delivery_announce_text(action: PendingAction) -> str:
+    payload = action.payload
+    lines = [f"Deliver work · contract {payload.get('contract_id') or action.job_id}"]
+    milestone = payload.get("milestone_label") or payload.get("milestone_id")
+    if milestone:
+        lines.append(f"Milestone: {milestone}")
+    files = payload.get("files")
+    if isinstance(files, list) and files:
+        lines.append("Files: " + ", ".join(str(item) for item in files))
+    workspace = payload.get("workspace")
+    if workspace:
+        lines.append(f"Folder: {workspace}")
+    lines.append("")
+    lines.append(action.render)
+    lines.append("")
+    lines.append("Tap Deliver to start the Upwork upload step. Nothing is submitted yet.")
+    return "\n".join(lines)
+
+
+def _delivery_submit_announce_text(action: PendingAction) -> str:
+    payload = action.payload
+    lines = [f"Submit milestone · contract {payload.get('contract_id') or action.job_id}"]
+    milestone = payload.get("milestone_label") or payload.get("milestone_id")
+    if milestone:
+        lines.append(f"Milestone: {milestone}")
+    names = payload.get("file_names") or payload.get("files")
+    if isinstance(names, list) and names:
+        lines.append("Attachments: " + ", ".join(str(item) for item in names))
+    lines.append("")
+    lines.append("Note to client:")
+    lines.append(action.render)
+    lines.append("")
+    lines.append("Tap Submit to send this for client review.")
+    return "\n".join(lines)
+
+
 def announce_text(action: PendingAction) -> str:
     """The exact message a queued action is shown in. Pure, so its hash is stable.
 
@@ -354,6 +467,10 @@ def announce_text(action: PendingAction) -> str:
     and any screening questions with their answers. The tap is checked against this
     message, so the human can approve only what they have seen.
     """
+    if action.kind == "delivery":
+        return _delivery_announce_text(action)
+    if action.kind == "delivery_submit":
+        return _delivery_submit_announce_text(action)
     if action.kind == "reply":
         return _reply_announce_text(action)
     title = str(action.payload.get("title") or action.job_id)
@@ -375,9 +492,13 @@ def announce_text(action: PendingAction) -> str:
 
 
 def mark_shown(db: Database, queued: list[PendingAction]) -> None:
-    """Bind each action to the text it will be shown in, before it is sent."""
+    """Bind each action to the shown text AND its stored fields, before it is sent.
+
+    Hashing the payload as well as the text means a field the card does not print (a
+    milestone id, a file uid, an answer) cannot change under an already-shown tap.
+    """
     for action in queued:
-        db.set_shown_hash(action.id, text_hash(announce_text(action)))
+        db.set_shown_hash(action.id, content_hash(action.payload, announce_text(action)))
 
 
 async def announce(bot, chat_id: int, queued: list[PendingAction]) -> None:
@@ -389,7 +510,7 @@ async def announce(bot, chat_id: int, queued: list[PendingAction]) -> None:
         await bot.send_message(
             chat_id=chat_id,
             text=announce_text(action),
-            reply_markup=approval_keyboard(action.id),
+            reply_markup=approval_keyboard(action.id, action.kind),
         )
 
 
@@ -428,6 +549,12 @@ def _tick(
                 chat_id=config.chat_id,
             )
             queued.extend(chat_result.queued)
+        if config.deliveries is not None:
+            queued.extend(
+                poll_deliveries(
+                    client=config.deliveries, db=db, gate=gate, chat_id=config.chat_id
+                )
+            )
         mark_shown(db, queued)
         return queued
     finally:
@@ -462,13 +589,19 @@ async def _safe_send(bot, chat_id: int, text: str) -> None:
         print(f"could not message {chat_id}: {exc}", file=sys.stderr)
 
 
-def approval_keyboard(action_id: str):
+def approval_keyboard(action_id: str, kind: str = "proposal"):
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
+    if kind == "delivery":
+        send_label = "✅ Deliver"
+    elif kind == "delivery_submit":
+        send_label = "✅ Submit"
+    else:
+        send_label = "✅ Send"
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("✅ Send", callback_data=f"ok:{action_id}"),
+                InlineKeyboardButton(send_label, callback_data=f"ok:{action_id}"),
                 InlineKeyboardButton("✖ Cancel", callback_data=f"no:{action_id}"),
             ]
         ]

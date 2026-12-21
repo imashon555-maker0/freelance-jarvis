@@ -107,6 +107,12 @@ def main() -> int:
         print(f"sent messages: {fake.sent_messages} (must be empty — nothing auto-sends)")
         if fake.sent_messages:
             failures += 1
+        print(
+            f"submitted milestones: {fake.submitted_milestones} "
+            "(must be empty — delivery needs a tap)"
+        )
+        if fake.submitted_milestones:
+            failures += 1
 
     print(f"\n{'FAIL' if failures else 'PASS'}: {failures} failing command(s)")
     return 1 if failures else 0

@@ -166,6 +166,11 @@ def job_from_upwork_record(record: dict[str, Any]) -> Job:
     return Job(**{**job.__dict__, "line": line, "url": url})
 
 
+def _raise_on_error_payload(tool: str, payload: Any) -> None:
+    if isinstance(payload, dict) and (payload.get("error") or payload.get("error_code")):
+        raise RuntimeError(f"{tool} failed: {payload.get('error') or payload.get('error_code')}")
+
+
 def _tool_error_text(result: Any) -> str | None:
     """MCP tools report failure with `isError`; read that first, never the prose."""
     if not isinstance(result, dict) or not result.get("isError"):
@@ -301,7 +306,17 @@ class UpworkMcpClient:
 
     def confirm_proposal(self, draft_id: str) -> dict[str, Any]:
         """Step 2 — the only call that spends Connects. Our gate guards this."""
-        return self._unwrap(self._call("confirm_draft", type="proposal", draft_id=draft_id))
+        return self.confirm_draft("proposal", draft_id)
+
+    def confirm_draft(self, draft_type: str, draft_id: str) -> dict[str, Any]:
+        """Confirm a prepared draft. `action=confirm`, `type`, `draft_id` per the schema."""
+        arguments: dict[str, Any] = {
+            "action": "confirm",
+            "params": {"type": str(draft_type), "draft_id": str(draft_id)},
+        }
+        if self._org(None):
+            arguments["org_uid"] = self._org(None)
+        return self._unwrap(self._call_checked("confirm_draft", **arguments))
 
     def pending_invitation(self, job_id: str) -> bool:
         """Invitations cannot be 'applied' to; apply would be the wrong call."""
@@ -358,6 +373,73 @@ class UpworkMcpClient:
         return _records(
             payload, keys=("messages", "stories", "data", "items", "results")
         )
+
+    # --- milestones and delivery ------------------------------------------
+    def list_milestones(
+        self, contract_id: str, *, org_uid: str | None = None
+    ) -> list[dict[str, Any]]:
+        arguments: dict[str, Any] = {
+            "action": "list",
+            "params": {"contract_id": str(contract_id)},
+        }
+        if self._org(org_uid):
+            arguments["org_uid"] = self._org(org_uid)
+        payload = self._unwrap(self._call_checked("list_milestones", **arguments))
+        return _records(payload, keys=("milestones", "items", "data", "results"))
+
+    def start_milestone_upload(self, *, reason: str = "") -> dict[str, Any]:
+        """Open an upload session for milestone deliverables.
+
+        The server does not take local file bytes: it returns task_id and a fallback URL
+        that the person opens in a browser to upload the files.
+        """
+        params: dict[str, Any] = {"context": "milestones"}
+        if reason:
+            params["reason"] = reason
+        arguments: dict[str, Any] = {"action": "upload", "params": params}
+        if self._org(None):
+            arguments["org_uid"] = self._org(None)
+        payload = self._unwrap(self._call_checked("start_attachment_upload", **arguments))
+        _raise_on_error_payload("start_attachment_upload", payload)
+        return payload if isinstance(payload, dict) else {"raw": payload}
+
+    def upload_status(self, task_id: str) -> dict[str, Any]:
+        arguments: dict[str, Any] = {"action": "get", "params": {"task_id": str(task_id)}}
+        if self._org(None):
+            arguments["org_uid"] = self._org(None)
+        payload = self._unwrap(self._call_checked("get_upload_status", **arguments))
+        return payload if isinstance(payload, dict) else {"raw": payload}
+
+    def confirm_upload(self, file_uids: list[str]) -> dict[str, Any]:
+        """Retain uploaded files in Upwork storage; returns file_uid values to attach."""
+        arguments: dict[str, Any] = {
+            "action": "confirm",
+            "params": {"context": "milestones", "file_ids": [str(uid) for uid in file_uids]},
+        }
+        if self._org(None):
+            arguments["org_uid"] = self._org(None)
+        payload = self._unwrap(self._call_checked("confirm_attachment_upload", **arguments))
+        _raise_on_error_payload("confirm_attachment_upload", payload)
+        return payload if isinstance(payload, dict) else {"raw": payload}
+
+    def preview_milestone_submit(
+        self,
+        *,
+        milestone_id: str,
+        message: str,
+        attachments: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Step 1 of a milestone submission: returns a preview and a draft_id. Submits nothing."""
+        params: dict[str, Any] = {
+            "milestone_id": str(milestone_id),
+            "message": message,
+        }
+        if attachments:
+            params["attachments"] = [str(uid) for uid in attachments]
+        arguments: dict[str, Any] = {"action": "submit", "params": params}
+        if self._org(None):
+            arguments["org_uid"] = self._org(None)
+        return self._unwrap(self._call_checked("submit_milestones", **arguments))
 
     # --- contracts --------------------------------------------------------
     def contracts(

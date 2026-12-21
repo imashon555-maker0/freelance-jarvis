@@ -186,16 +186,36 @@ def cmd_serve(_args: argparse.Namespace) -> int:
         def reply_sender(action):  # sends one approved client reply
             return send_reply_action(client=client, action=action)
 
-        def work_runner(contract_id, line="web"):
+        def work_runner(contract_id, line="web", chat_id=0):
             from .contract import work_for_contract
+            from .delivery import propose_delivery
 
-            return work_for_contract(
+            result = work_for_contract(
                 client,
                 contract_id,
                 model=model,
                 workspace=Path("work") / contract_id,
                 line=line,
             )
+            action, note = propose_delivery(
+                client=client,
+                db=db,
+                gate=gate,
+                contract_id=contract_id,
+                result=result,
+                chat_id=chat_id,
+            )
+            return result, action, note
+
+        def delivery_start_sender(action):
+            from .delivery import start_delivery
+
+            return start_delivery(client=client, action=action)
+
+        def delivery_submit_sender(action):
+            from .delivery import submit_delivery
+
+            return submit_delivery(client=client, action=action, db=db)
     else:
         print(
             "no Upwork tokens found: /sweep runs fixture jobs and approvals cannot submit.\n"
@@ -238,6 +258,8 @@ def cmd_serve(_args: argparse.Namespace) -> int:
         application.bot_data["chat"] = chat
         application.bot_data["send_reply"] = reply_sender
         application.bot_data["work"] = work_runner
+        application.bot_data["send_delivery_start"] = delivery_start_sender
+        application.bot_data["send_delivery_submit"] = delivery_submit_sender
 
     if sender is not None and settings.poll_interval_seconds > 0:
         # The owner is the first allowed id; in a private chat that is also the chat id.
@@ -249,6 +271,7 @@ def cmd_serve(_args: argparse.Namespace) -> int:
             chat_id=min(settings.allowed_user_ids),
             interval_seconds=float(settings.poll_interval_seconds),
             messages=chat_client,
+            deliveries=chat_client,
         )
     elif settings.poll_interval_seconds <= 0:
         print("POLL_INTERVAL_SECONDS=0: background polling is off; /sweep still works.")
@@ -441,6 +464,27 @@ def cmd_upwork_work(args: argparse.Namespace) -> int:
         print(f"work failed: {exc}", file=sys.stderr)
         return 1
     print(result.report())
+    if result.passed:
+        from .delivery import propose_delivery
+
+        db = _open_db(settings)
+        gate = ApprovalGate(db, settings.approval_ttl_minutes)
+        action, note = propose_delivery(
+            client=client,
+            db=db,
+            gate=gate,
+            contract_id=contract_id,
+            result=result,
+            chat_id=args.chat_id,
+        )
+        if action is not None:
+            print(
+                f"\nDelivery card queued {action.id} (expires in "
+                f"{settings.approval_ttl_minutes}m; no Telegram buttons: use /work in Telegram)"
+            )
+        elif note:
+            print(f"\n{note}")
+        print("Nothing was submitted. Delivery needs your tap in Telegram.")
     return 0 if result.passed else 1
 
 
@@ -591,10 +635,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_work.add_argument("--input-file", default="", help="client's CSV, required for --line data")
     p_work.add_argument("--rounds", type=int, default=3, help="build/check rounds (default 3)")
-    p_work.add_argument(
-        "--offline", action="store_true", help="use the fake model instead of Ollama"
-    )
+    p_work.add_argument("--offline", action="store_true", help="use the fake model instead of Ollama")
     p_work.add_argument("--work-dir", default="work", help="where job folders go (default: work)")
+    p_work.add_argument("--chat-id", type=int, default=0)
     p_work.set_defaults(func=cmd_upwork_work)
 
     p_chat = up_sub.add_parser(
