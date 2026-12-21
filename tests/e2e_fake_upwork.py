@@ -62,6 +62,7 @@ def main() -> int:
             ["upwork", "search", "--days", "1", "--limit", "5"],
             ["upwork", "sweep", "--days", "1", "--offline", "--chat-id", "1"],
             ["upwork", "chat", "--offline", "--chat-id", "1"],
+            ["upwork", "work", "contract-1", "--offline", "--work-dir", str(tmp / "upwork-work")],
             [
                 "work",
                 "demo-contract",

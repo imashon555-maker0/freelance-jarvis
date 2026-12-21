@@ -185,6 +185,17 @@ def cmd_serve(_args: argparse.Namespace) -> int:
 
         def reply_sender(action):  # sends one approved client reply
             return send_reply_action(client=client, action=action)
+
+        def work_runner(contract_id, line="web"):
+            from .contract import work_for_contract
+
+            return work_for_contract(
+                client,
+                contract_id,
+                model=model,
+                workspace=Path("work") / contract_id,
+                line=line,
+            )
     else:
         print(
             "no Upwork tokens found: /sweep runs fixture jobs and approvals cannot submit.\n"
@@ -226,6 +237,7 @@ def cmd_serve(_args: argparse.Namespace) -> int:
     if chat_client is not None:
         application.bot_data["chat"] = chat
         application.bot_data["send_reply"] = reply_sender
+        application.bot_data["work"] = work_runner
 
     if sender is not None and settings.poll_interval_seconds > 0:
         # The owner is the first allowed id; in a private chat that is also the chat id.
@@ -391,6 +403,47 @@ def cmd_upwork_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_upwork_work(args: argparse.Namespace) -> int:
+    from .contract import CONTRACT_ID, work_for_contract
+
+    settings = Settings.from_env()
+    contract_id = args.contract_id.strip()
+    if not CONTRACT_ID.fullmatch(contract_id):
+        print(
+            "contract id may contain only letters, digits, dot, dash and underscore",
+            file=sys.stderr,
+        )
+        return 2
+    input_csv = ""
+    if args.line == "data":
+        if not args.input_file:
+            print("data cleanup needs --input-file (the client's CSV)", file=sys.stderr)
+            return 2
+        input_path = Path(args.input_file)
+        if not input_path.exists():
+            print(f"no such input CSV: {input_path}", file=sys.stderr)
+            return 2
+        input_csv = input_path.read_text(encoding="utf-8-sig")
+
+    client, _store = _upwork_client(settings)
+    model = FakeModel() if args.offline else build_model(settings)
+    try:
+        result = work_for_contract(
+            client,
+            contract_id,
+            model=model,
+            workspace=Path(args.work_dir) / contract_id,
+            line=args.line,
+            input_csv=input_csv,
+            rounds=args.rounds,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"work failed: {exc}", file=sys.stderr)
+        return 1
+    print(result.report())
+    return 0 if result.passed else 1
+
+
 def cmd_upwork_chat(args: argparse.Namespace) -> int:
     from .chat import run_chat
     from .telegram_bot import announce_text
@@ -528,6 +581,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--days", type=int, default=1)
     p_search.add_argument("--limit", type=int, default=20)
     p_search.set_defaults(func=cmd_upwork_search)
+
+    p_work = up_sub.add_parser(
+        "work", help="read a contract and its chat, build and check the work (sends nothing)"
+    )
+    p_work.add_argument("contract_id")
+    p_work.add_argument(
+        "--line", choices=("web", "data"), default="web", help="work type (default: web)"
+    )
+    p_work.add_argument("--input-file", default="", help="client's CSV, required for --line data")
+    p_work.add_argument("--rounds", type=int, default=3, help="build/check rounds (default 3)")
+    p_work.add_argument(
+        "--offline", action="store_true", help="use the fake model instead of Ollama"
+    )
+    p_work.add_argument("--work-dir", default="work", help="where job folders go (default: work)")
+    p_work.set_defaults(func=cmd_upwork_work)
 
     p_chat = up_sub.add_parser(
         "chat", help="read client messages; queues reply drafts, sends nothing"

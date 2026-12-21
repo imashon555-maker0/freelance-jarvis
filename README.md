@@ -232,6 +232,18 @@ you one card on Telegram: the client's message and your drafted reply, with **Se
 `gigloop work <contract_id> --brief-file brief.txt` builds the work for one job in its
 own folder, `work/<contract_id>/`, and checks it. It sends nothing to the client.
 
+When Upwork is signed in, the same runner can read the brief from Upwork:
+
+- In Telegram: `/work <contract_id>`. The bot reads the contract
+  (`list_contracts action=get`) and its chat (`get_messages action=find_room`, then
+  `list_messages`), uses title, description, milestones and recent chat as the brief,
+  builds in `work/<contract_id>/`, and replies with the report.
+- In a terminal: `gigloop upwork work <contract_id> --offline` does the same, with the
+  fake model. For data cleanup add `--line data --input-file client.csv`; `/work` in
+  Telegram runs web pages only, because the CSV cannot be read there yet.
+- If the contract has no chat room yet, or the room cannot be read, the build still runs
+  from the contract text alone. An unknown contract is reported, not guessed at.
+
 1. The local model returns a set of text files as JSON (`index.html`, plus at most two
    CSS or extra HTML files).
 2. The runner checks every path first, then writes the files. Absolute paths, `..`,
@@ -264,6 +276,7 @@ gigloop upwork tools          # confirm what the server exposes
 gigloop upwork dashboard      # Connects balance, invitations, offers
 gigloop upwork search --days 1        # date-filtered recent jobs, scored
 gigloop upwork sweep --days 1 --offline   # full sweep; queues approvals, submits nothing
+gigloop upwork work <contract_id> --offline   # read contract + chat, build and check the work
 ```
 
 Queued items from the CLI sweep have no Telegram buttons, so they cannot be approved
@@ -315,6 +328,7 @@ To verify the whole client without credentials:
 | `gigloop/orchestrator.py` | One sweep: fetch → score → draft → lint → queue |
 | `gigloop/chat.py` | Client chat: read unread messages → draft reply → queue for a tap |
 | `gigloop/work.py` | Job runner: build a page or CSV cleanup in its own folder → check → fix |
+| `gigloop/contract.py` | Brief from an Upwork contract and its chat, then run the job runner |
 | `gigloop/evals.py` | Rubric evals for proposals and gates |
 | `gigloop/telegram_bot.py` | Telegram surface (lazy import) |
 | `gigloop/mcp/transport.py` | Streamable-HTTP JSON-RPC, session id, SSE parsing |
@@ -348,4 +362,7 @@ MIT — see [LICENSE](LICENSE).
 - The job runner is tested with the fake model only. No real Ollama build has been made,
   it builds landing pages and CSV cleanups (not writing), and nothing delivers the work
   to a client yet.
+- Reading a contract and its chat through Upwork MCP is tested against the fake server
+  only. The real contract fields (title, description, milestones) and the room lookup
+  are parsed tolerantly; `/work` has not been run against a live contract yet.
 - GUI control is deliberately absent.

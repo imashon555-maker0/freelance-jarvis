@@ -16,6 +16,7 @@ from pathlib import Path
 from .approval import ApprovalGate, text_hash
 from .chat import MessageClient, run_chat
 from .config import Settings
+from .contract import CONTRACT_ID
 from .db import Database
 from .jobsources import JobSource
 from .llm import ModelClient
@@ -126,6 +127,7 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
             "gigloop ready.\n"
             "/sweep — run a sweep now\n"
             "/chat — check client messages now\n"
+            "/work <contract_id> — build the work for a contract\n"
             "/queue — list pending approvals\n"
             "/status — counts and expiry\n"
             "/expire — drop stale approvals"
@@ -160,6 +162,45 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
             return
         mark_shown(db, queued)
         await announce(context.bot, int(update.effective_chat.id), queued)
+
+    async def work(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await guard(update):
+            return
+        runner = context.application.bot_data.get("work")
+        if runner is None:
+            await update.effective_message.reply_text(
+                "No work runner configured. Sign in to Upwork first (`gigloop upwork login`)."
+            )
+            return
+        args = context.args or []
+        if not args:
+            await update.effective_message.reply_text("Usage: /work <contract_id> [web]")
+            return
+        contract_id = str(args[0]).strip()
+        line = str(args[1]).strip().lower() if len(args) > 1 else "web"
+        if not CONTRACT_ID.fullmatch(contract_id):
+            await update.effective_message.reply_text(
+                "Contract id may contain only letters, digits, dot, dash and underscore."
+            )
+            return
+        if line != "web":
+            await update.effective_message.reply_text(
+                "Only web pages run from /work for now. Data cleanup needs the CSV file: "
+                f"gigloop upwork work {contract_id} --line data --input-file client.csv"
+            )
+            return
+        await update.effective_message.reply_text(
+            "Reading the contract and building. This can take a few minutes."
+        )
+        try:
+            result = await asyncio.to_thread(runner, contract_id, line)
+        except Exception as exc:  # noqa: BLE001 - show the real reason
+            await update.effective_message.reply_text(f"Work failed: {exc}")
+            return
+        report = result.report()
+        if len(report) > 4000:
+            report = report[:3990] + "\n… (cut)"
+        await update.effective_message.reply_text(report)
 
     async def queue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await guard(update):
@@ -251,6 +292,7 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("sweep", sweep))
     application.add_handler(CommandHandler("chat", chat))
+    application.add_handler(CommandHandler("work", work))
     application.add_handler(CommandHandler("queue", queue))
     application.add_handler(CommandHandler("status", status))
     application.add_handler(CommandHandler("expire", expire))

@@ -359,6 +359,73 @@ class UpworkMcpClient:
             payload, keys=("messages", "stories", "data", "items", "results")
         )
 
+    # --- contracts --------------------------------------------------------
+    def contracts(
+        self,
+        *,
+        statuses: tuple[str, ...] = ("ACTIVE",),
+        limit: int = 10,
+        org_uid: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Search contracts. `list_contracts action=search` is the discovery call."""
+        arguments: dict[str, Any] = {
+            "action": "search",
+            "params": {"contract_statuses": list(statuses), "limit": limit},
+        }
+        if self._org(org_uid):
+            arguments["org_uid"] = self._org(org_uid)
+        payload = self._unwrap(self._call_checked("list_contracts", **arguments))
+        return _records(
+            payload, keys=("contracts", "results", "items", "nodes", "data", "edges")
+        )
+
+    def get_contract(
+        self, contract_id: str, *, org_uid: str | None = None
+    ) -> dict[str, Any]:
+        """Full contract record by id. Raises when the server reports an error."""
+        arguments: dict[str, Any] = {
+            "action": "get",
+            "params": {"contract_id": str(contract_id)},
+        }
+        if self._org(org_uid):
+            arguments["org_uid"] = self._org(org_uid)
+        payload = self._unwrap(self._call_checked("list_contracts", **arguments))
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"contract {contract_id}: unexpected response")
+        if payload.get("error") or payload.get("error_code"):
+            raise RuntimeError(
+                f"contract {contract_id}: {payload.get('error') or payload.get('error_code')}"
+            )
+        for source in (payload, payload.get("data"), payload.get("node")):
+            if not isinstance(source, dict):
+                continue
+            nested = source.get("contract")
+            if isinstance(nested, dict):
+                return nested
+            if source is not payload and any(
+                key in source for key in ("title", "description", "offer", "contract_id")
+            ):
+                return source
+        return payload
+
+    def find_contract_room(
+        self, contract_id: str, *, org_uid: str | None = None
+    ) -> str:
+        """Room id for a contract's chat, or "" when there is none yet."""
+        arguments: dict[str, Any] = {
+            "action": "find_room",
+            "params": {"context_type": "contract", "context_id": str(contract_id)},
+        }
+        org = self._org(org_uid)
+        if org:
+            arguments["org_uid"] = org
+            arguments["params"]["organization_id"] = org
+        try:
+            payload = self._unwrap(self._call_checked("get_messages", **arguments))
+        except Exception:  # no room yet, or the lookup failed: build without the chat
+            return ""
+        return _room_id_from(payload)
+
     def send_message(
         self,
         room_id: str,
@@ -388,6 +455,35 @@ class UpworkMcpClient:
         ):
             raise RuntimeError(f"send_message failed: {payload}")
         return payload if isinstance(payload, dict) else {"raw": payload}
+
+
+def _room_id_from(payload: Any) -> str:
+    """Room id from a `find_room` response, whichever key the server uses."""
+    if isinstance(payload, list):
+        return _room_id_from(payload[0]) if payload else ""
+    if not isinstance(payload, dict):
+        return ""
+    if payload.get("error") or payload.get("error_code"):
+        return ""
+    for key in ("room_id", "roomId", "id"):
+        value = payload.get(key)
+        if isinstance(value, (str, int)) and str(value).strip():
+            return str(value).strip()
+    room = payload.get("room")
+    if isinstance(room, dict):
+        for key in ("id", "room_id", "roomId"):
+            value = room.get(key)
+            if isinstance(value, (str, int)) and str(value).strip():
+                return str(value).strip()
+    for key in ("rooms", "data", "items", "results"):
+        value = payload.get(key)
+        if isinstance(value, list) and value:
+            return _room_id_from(value[0])
+        if isinstance(value, dict):
+            found = _room_id_from(value)
+            if found:
+                return found
+    return ""
 
 
 def _records(

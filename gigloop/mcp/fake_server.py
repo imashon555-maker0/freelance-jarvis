@@ -81,6 +81,17 @@ class FakeMcpServer:
             ],
         }
         self.sent_messages: list[dict[str, str]] = []
+        self.contracts: dict[str, dict[str, Any]] = {
+            "contract-1": {
+                "id": "contract-1",
+                "title": "One-page site for a coffee shop",
+                "description": (
+                    "Build a one-page site. It must list opening hours and a contact link."
+                ),
+                "status": "ACTIVE",
+            },
+        }
+        self.contract_rooms: dict[str, str] = {"contract-1": "room-1"}
 
     # --- lifecycle --------------------------------------------------------
     def __enter__(self) -> FakeMcpServer:
@@ -260,6 +271,7 @@ class FakeMcpServer:
                                         {"name": "confirm_draft", "description": "submit"},
                                         {"name": "get_messages", "description": "rooms and messages"},
                                         {"name": "send_message", "description": "send a message"},
+                                        {"name": "list_contracts", "description": "contracts"},
                                     ]
                                 },
                         }
@@ -336,9 +348,34 @@ class FakeMcpServer:
         if name == "get_freelancer_dashboard":
             return {"connects": 42, "invitations": 0, "offers": 0}
 
+        if name == "list_contracts":
+            action = args.get("action")
+            params = args.get("params") or {}
+            if action == "get":
+                contract_id = str(params.get("contract_id") or "")
+                contract = self.contracts.get(contract_id)
+                if contract is None:
+                    return {"error": "unknown contract"}
+                return {"contract": contract}
+            if action == "search":
+                return {
+                    "contracts": [
+                        {"id": c["id"], "title": c["title"], "status": c.get("status")}
+                        for c in self.contracts.values()
+                    ]
+                }
+            return {"error": f"unknown list_contracts action {action}"}
+
         if name == "get_messages":
             action = args.get("action")
             params = args.get("params") or {}
+            if action == "find_room":
+                if params.get("context_type") != "contract":
+                    return {"error": "unsupported context"}
+                room_id = self.contract_rooms.get(str(params.get("context_id") or ""))
+                if room_id is None or room_id not in self.rooms:
+                    return {"error": "room not found"}
+                return {"room_id": room_id}
             if action == "list_rooms":
                 rooms = [
                     {

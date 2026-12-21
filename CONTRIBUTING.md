@@ -77,3 +77,5 @@ These are open, and a real contribution would close one:
   fake server only. No live message has been read or sent yet.
 - The job runner builds a landing page or a CSV cleanup and checks it, tested against
   the fake model only. No real model build yet, and no delivery to a client yet.
+- `/work <contract_id>` reads the contract and chat through Upwork MCP and then runs the
+  runner, tested against the fake server only. No live contract has been read yet.
