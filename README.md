@@ -395,26 +395,184 @@ report says so.
 
 ## Live test on your PC
 
-Do these in order when you are back at your PC. Each step is small on purpose.
+Do these in order when you are back at your PC. Each step has the command or Telegram
+message, what you should see if it works, and what to send back if it fails.
 
-1. **Install.** Run the setup exe from the latest Actions run (`GigloopSetup-windows`).
-   Fill `.env` with your Telegram token and owner id. Run `gigloop serve` and send
-   `/start` in Telegram. If the bot answers, Telegram is ready.
-2. **Sign in to Upwork.** Run `gigloop upwork login` and finish the browser step. Run
-   `gigloop upwork tools` and `gigloop upwork dashboard` to check the sign-in.
-3. **Proposals.** Send `/sweep` in Telegram. Pick one card, read the draft and the
-   screening answers, then tap Send or Cancel. Connects are spent on Send.
-4. **Client chat.** Send `/chat` in Telegram. `gigloop serve` also checks chat on each
-   tick, at night too. Read the reply and tap Send or Cancel.
-5. **Build.** Send `/work <contract_id>` in Telegram. Wait for the check report and the
-   Deliver card. Do this on a contract with an active milestone.
-6. **Deliver.** Tap Deliver. Open the upload link on your PC and attach the files from
-   `work/<contract_id>/`. Wait for the Submit card (one tick, up to about 75 seconds).
-   Read the note, then tap Submit.
-7. **Payment.** Send `/status` in Telegram. It shows the milestone state from Upwork.
-   When the client releases payment, the bot sends one message.
+**Before you start.** Open the gigloop folder in File Explorer. Click the address bar,
+type `cmd`, press Enter. Turn on the virtual environment in that window:
 
-If a step gives a wrong result, send the text or the error and the shape can be fixed.
+```bat
+.venv\Scripts\activate.bat
+```
+
+Run every terminal command below in that same window. To copy a message from the black
+window: drag the mouse over the text, then press Enter. To copy a Telegram message:
+long-press it or right-click it, then Copy. **Never send `.env` or
+`data/upwork_tokens.json`** — they hold your keys. Send only the text you see.
+
+### 1. Install and start the bot
+
+1. Run the Windows setup exe from the latest Actions run (`GigloopSetup-windows`).
+   Fill `.env` with your Telegram token and your numeric user id.
+2. In the folder window run:
+
+   ```bat
+   gigloop serve
+   ```
+
+3. Send `/start` in Telegram.
+
+**You should see:** the black window prints `gigloop running. Ctrl+C to stop.` Telegram
+replies `gigloop ready.` and a list of commands (`/sweep`, `/chat`, `/work`,
+`/queue`, `/status`, `/expire`). If you are not signed in to Upwork yet, the window also
+prints `no Upwork tokens found: /sweep runs fixture jobs and approvals cannot submit.`
+That is normal at this step.
+
+**If it fails, send:** the full text the black window shows (or the error from the setup
+page), what you typed, and whether `/start` got any reply. Remove your token and your
+user id before you send.
+
+### 2. Sign in to Upwork
+
+Keep `gigloop serve` running in one window. Open a second Command Prompt in the folder
+and activate the venv again (`.venv\Scripts\activate.bat`). Then run:
+
+```bat
+gigloop upwork login
+gigloop upwork tools
+gigloop upwork dashboard
+```
+
+Finish the browser sign-in when it opens.
+
+**You should see:**
+
+- `login`: `signed in. Token stored at ...\data\upwork_tokens.json` and
+  `expires in <number>s; refresh token held for renewal`.
+- `tools`: a list of tool names, one per line, ending in `<number> tools`.
+- `dashboard`: a block of JSON text, up to 2000 characters.
+
+After `login` works, stop `gigloop serve` with Ctrl+C and start it again (`gigloop
+serve`). It only turns on the background loop at start. The window should now print
+`polling for new jobs every 75s` and **not** the `no Upwork tokens found` line.
+
+**If it fails, send:** the command you ran, the full error line (for example `login
+failed: ...`, `could not list tools: ...` or `dashboard failed: ...`), and the page or
+message the browser showed. Never send the contents of `upwork_tokens.json`.
+
+### 3. Proposals
+
+Send `/sweep` in Telegram.
+
+**You should see:** `Sweeping…`, then `Queued 1 for approval.` (or more) and one card
+per job: `[score N] <title>`, the job link, `Bid: $<amount> (budget: ...)`, any
+`screening questions` with `Q1:`/`A1:` lines, the proposal text, and two buttons:
+`✅ Send` and `✖ Cancel`. If no job passes, you see `Nothing cleared the bar this
+sweep.` — that is a normal result, not an error.
+
+Read the draft and the screening answers. Tap **✅ Send** on one card. Connects are spent
+on Send.
+
+**You should see after the tap:** the card changes to `Submitted to Upwork. Draft
+<id>. Connects were spent on this one.` If you tap Cancel, it changes to `Rejected.`
+
+**If it fails, send:** the exact card text you tapped, the text the card changed to
+(for example `Not sent: ...` or `Approved, but not submitted (preview): ...`), and any
+line from the black window at the same time. A card can expire after 60 minutes
+(`Not sent: expired`) — run `/sweep` again for a fresh card.
+
+### 4. Client chat
+
+Send `/chat` in Telegram. `gigloop serve` also checks chat on every tick, at night too.
+
+**You should see:** `Checking client messages…`, then either `No new client messages.`
+or a card: `Client message · <room title>`, `Client: <their message>`, `Your reply:`
+and the drafted reply, with `✅ Send` and `✖ Cancel` buttons. Tap **✅ Send** on one
+card.
+
+**You should see after the tap:** the card changes to `Sent to the client on Upwork.`
+
+**If it fails, send:** the command, the card text (in full if it is short), the text the
+card changed to, and any line from the black window. If the card shows the wrong client
+message or the wrong sender name, send that card text — the real Upwork field names can
+be fixed from it.
+
+### 5. Build
+
+Pick a real contract that has an active milestone. Send `/work <contract_id>` in
+Telegram, for example `/work contract-123`.
+
+**You should see:** `Reading the contract and building. This can take a few minutes.`
+Then a report: the contract, the files written (inside `work\<contract_id>\`), each
+check with a pass mark, and what was not checked. If the build passed and a milestone is
+active, a **Deliver work** card follows: `Deliver work · contract <id>`, `Milestone:`,
+`Files:`, `Folder: work\<contract_id>`, the check report, the line `Tap Deliver to start
+the Upwork upload step. Nothing is submitted yet.`, and `✅ Deliver` / `✖ Cancel`
+buttons. No tap happens yet.
+
+If the contract has no active milestone or the build failed, the report says so instead
+(for example `No delivery card queued: no active milestone was found on this contract
+(states: ...)`).
+
+**If it fails, send:** the contract id, the first line of the message after `/work` (for
+example `Work failed: ...`), the report text if it arrived, and the last lines from the
+black window.
+
+### 6. Deliver
+
+Tap **✅ Deliver** on the card from step 5.
+
+**You should see:** the card changes to `Upload started on Upwork. Open this link and
+attach the files:` followed by a link and the file names, ending with `I will check when
+they arrive, then ask you to tap Submit milestone.`
+
+Open that link on your PC. Attach the files from `work\<contract_id>\` (the same names
+as on the card). Wait one tick (up to about 75 seconds).
+
+**You should see:** a **Submit milestone** card: `Submit milestone · contract <id>`,
+`Milestone:`, `Attachments:` with the file names, `Note to client:` with the drafted
+note, and `Tap Submit to send this for client review.` with `✅ Submit` / `✖ Cancel`.
+Read the note first. Then tap **✅ Submit**.
+
+**You should see after the tap:** the card changes to `Milestone submitted for client
+review. Nothing else is sent.` OR `Milestone sent for review, but one step finishes on
+Upwork's website: <link>`. In the second case, open that link and finish the step on
+Upwork. The bot does not claim the milestone was submitted.
+
+**If it fails, send:** the card text after each tap, any message like `Approved, but not
+sent (upload): ...` or `(preview): ...` or `(confirm): ...`, and whether the files show
+in the Upwork workroom. Also tell me if you get `Upload session expired. Nothing was
+submitted.` or the reminder `Reminder: the files are not on Upwork yet.` If the upload
+link or the `action_required` link is wrong or missing, send the text of that message
+(no need to send the link itself).
+
+### 7. Payment
+
+Send `/status` in Telegram.
+
+**You should see:** `Pending: <number>` and `Deliveries:` followed by one line per
+submitted milestone, for example `- <contract_id> · <milestone label>: submitted ·
+Upwork: <state>`, or `Deliveries: none tracked.` if nothing is submitted yet. After a
+tick, the line shows the current Upwork state.
+
+When the client releases the payment, the bot sends one plain message, with no buttons:
+`Payment released: <label> on contract <id>. Upwork state: <state>. Check your Upwork
+reports.` You get this message once.
+
+**If it fails, send:** the full `/status` text, the contract id and milestone name, what
+Upwork shows for that milestone on its website, and the last lines from the black
+window. If the bot sends `Poll failed: ...`, send that line — the loop keeps running.
+
+### When something else goes wrong
+
+- A Telegram card is wrong or cut off? Send the card text as you see it. Cards over 4000
+  characters end with `… (cut)` on purpose.
+- A tap says `Not sent: content changed since you were shown it` or `Unknown or expired
+  action.`? Send those words. Do not tap again; ask for a fresh card (`/sweep`,
+  `/chat`, or `/work <contract_id>`).
+- The bot stops or the window closes? Note the last 10 lines in the window, start
+  `gigloop serve` again, and send those lines.
+
 
 ## Upwork MCP
 
