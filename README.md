@@ -1,8 +1,9 @@
 # gigloop
 
-A local-first agent that finds freelance jobs, scores them against a rubric, drafts a
-proposal, and **stops** for one tap of your approval. It runs on your own machine, on a
-local model, over Telegram.
+A local-first agent that runs the full freelance loop on your own machine, on a local
+model, over Telegram, for $0 in tools: find jobs, score them, draft the proposal, read
+client chat, build the work, deliver the milestone, and watch for payment. Every
+proposal, client message and delivery **stops** for your approval tap.
 
 Design decisions live in [build-plan.md](build-plan.md) and [product-plan.md](product-plan.md).
 This README is how the code works.
@@ -19,12 +20,19 @@ This README is how the code works.
 5. **Lint** the draft; a draft that fails never reaches your phone.
 6. **Queue** it as a pending action with a content hash and a TTL.
 7. **Ask** you on Telegram with inline buttons. Approve sends; anything else does not.
+8. **Read** unread client messages and draft a short reply; your tap sends it.
+9. **Build** the work for a contract (`/work <contract_id>`) in `work/<contract_id>/`
+   and run deterministic checks until they pass.
+10. **Deliver** in two taps: start the Upwork upload (you open the link and attach the
+    files), then submit the milestone once the files arrive.
+11. **Track** the submitted milestone; the bot sends one message when the client
+    releases payment.
 
 ## Why the gate is built the way it is
 
 - **Content hash.** The approval is bound to the exact text you were shown, and that
-  text includes the bid and the budget. Edit the draft or the bid afterwards and the
-  approval is void.
+  text includes the bid and the budget. Edit the draft, the bid, a screening answer, a
+  milestone id or a file id afterwards and the approval is void.
 - **At-most-once.** Approval is a conditional `UPDATE ... WHERE status='pending'`, so a
   double tap or a crash mid-send cannot send twice.
 - **TTL.** Pending approvals expire (default 60 min) and a stale tap is refused.
@@ -82,6 +90,10 @@ It is safe to run any step again. That is how you repair a half-finished install
 5. Leave the window open. Press **Ctrl+C** to stop it.
 
 Next time you start it, do steps 1, 2 and 4 only.
+
+To connect Upwork, run `gigloop upwork login` in the same window and finish the browser
+step. You need this for live jobs, client chat, `/work` and delivery. See
+**Live test on your PC** below for the full order.
 
 ### If something fails
 
@@ -185,6 +197,8 @@ gigloop lint "path/to/draft.txt"
 gigloop expire
 gigloop work demo-contract --brief-file brief.txt --offline   # build + check a landing page
 gigloop work data-contract --line data --brief-file brief.txt --input-file client.csv --offline
+gigloop upwork login          # sign in to Upwork MCP once (opens your browser)
+gigloop upwork work contract-1 --offline   # read contract + chat, build, queue a Deliver card
 gigloop serve                 # Telegram bot; needs the token and your user ID
 ```
 
@@ -195,13 +209,17 @@ the real linter, the real approval gate and the real evals against fixture data.
 exists, and fixture jobs with no submitter when it does not — so an approval can never
 claim a fixture job was sent.
 
-While it runs and Upwork is signed in, a background loop sweeps every
-`POLL_INTERVAL_SECONDS` (75s, `0` disables), pauses job sweeps during quiet hours, and
-pushes each new job to you with its buttons. Without Upwork tokens the
-loop is off; `/sweep` still works. That loop is what puts a proposal in front of you inside the 3–4 minute
-window where reply rate is +78%. Each tick runs on its own SQLite connection in a worker
-thread, so a slow model never freezes the buttons; a failed tick is reported once and the
-loop keeps polling.
+While it runs and Upwork is signed in, a background loop runs every
+`POLL_INTERVAL_SECONDS` (75s, `0` disables). Each tick sweeps new jobs (paused during
+quiet hours), reads unread client messages, checks waiting uploads and checks submitted
+milestones. Chat, delivery and payment checks run at night too. Without Upwork tokens
+the loop is off; `/sweep` still works. That loop is what puts a proposal in front of you
+inside the 3–4 minute window where reply rate is +78%. Each tick runs on its own SQLite
+connection in a worker thread, so a slow model never freezes the buttons; a failed tick
+is reported once and the loop keeps polling.
+
+Telegram commands: `/start`, `/sweep`, `/chat`, `/work <contract_id>`, `/queue`,
+`/status` (pending approvals, deliveries and expiry), `/expire`.
 
 ## Client chat
 
@@ -339,7 +357,7 @@ gigloop upwork work <contract_id> --offline   # read contract + chat, build and 
 Queued items from the CLI sweep have no Telegram buttons, so they cannot be approved
 there. Use `/sweep` in Telegram to get items you can approve.
 
-How it works, and the two details that matter:
+How it works, and the details that matter:
 
 - **Freshness.** `find_jobs action=smart_search, mode=most_recent` is the only
 date-filtered path (`days_posted`, `from_date`, `to_date`); plain `search` cannot filter by
@@ -380,19 +398,22 @@ To verify the whole client without credentials:
 | `gigloop/scoring.py` | Rubric + hard rejects |
 | `gigloop/proposal.py` | Render + lint (the measured proposal rules) |
 | `gigloop/gates.py` | Deterministic delivery checks per service line |
-| `gigloop/llm.py` | Ollama OpenAI-compatible client + offline fake |
+| `gigloop/llm.py` | Ollama OpenAI-compatible client + offline fake (drafts, answers, replies, builds, delivery notes) |
 | `gigloop/jobsources.py` | Fixtures, and the Upwork MCP adapter seam |
 | `gigloop/orchestrator.py` | One sweep: fetch → score → draft → lint → queue |
 | `gigloop/chat.py` | Client chat: read unread messages → draft reply → queue for a tap |
 | `gigloop/work.py` | Job runner: build a page or CSV cleanup in its own folder → check → fix |
 | `gigloop/contract.py` | Brief from an Upwork contract and its chat, then run the job runner |
-| `gigloop/delivery.py` | Deliver card → upload link → Submit card → milestone preview + confirm |
+| `gigloop/delivery.py` | Deliver card → upload link → Submit card → milestone preview + confirm → payment tracking |
 | `gigloop/evals.py` | Rubric evals for proposals and gates |
 | `gigloop/telegram_bot.py` | Telegram surface (lazy import) |
 | `gigloop/mcp/transport.py` | Streamable-HTTP JSON-RPC, session id, SSE parsing |
 | `gigloop/mcp/oauth.py` | Discovery, DCR, PKCE, loopback callback, refresh |
 | `gigloop/mcp/upwork.py` | Upwork tools, record mapping, two-step proposals |
 | `gigloop/mcp/fake_server.py` | Fake server for tests: same protocol, no credentials |
+| `setup_app/` | Stdlib-only setup wizard (browser page + `--cli`) |
+| `build_exe.py` | Builds the one-file installer with PyInstaller |
+| `tests/` | Offline tests; `tests/e2e_fake_upwork.py` runs the whole MCP client end to end |
 
 ## Contributing
 
