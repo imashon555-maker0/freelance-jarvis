@@ -7,7 +7,7 @@ Every rule here comes from measured data (product-plan.md §1):
   - do not restate the job title                        (5.5% vs 6.4%)
   - 100-220 words, not longer                           (length is otherwise flat)
   - no closing question                                 (questions did not help)
-  - exactly one proof link
+  - at most one link; exactly one when the profile has proof samples
 
 A draft that fails the lint is never queued to the human. The gate is the second
 line of defence; this is the first.
@@ -86,8 +86,12 @@ def _title_restated(first_lines: str, title: str) -> bool:
     return overlap >= 0.85
 
 
-def lint(text: str, job: Job) -> list[str]:
-    """Return a list of violations. Empty means it is safe to show a human."""
+def lint(text: str, job: Job, *, require_link: bool = True) -> list[str]:
+    """Return a list of violations. Empty means it is safe to show a human.
+
+    Set `require_link=False` when the profile has no proof samples: the proposal then
+    goes out without a link, and only a second link is a violation.
+    """
     violations: list[str] = []
     stripped = text.strip()
 
@@ -110,10 +114,10 @@ def lint(text: str, job: Job) -> list[str]:
         violations.append("restates the job title in the first lines")
 
     links = URL_RE.findall(stripped)
-    if len(links) == 0:
-        violations.append("no proof link")
-    elif len(links) > 1:
+    if len(links) > 1:
         violations.append(f"{len(links)} links (exactly one expected)")
+    elif require_link and not links:
+        violations.append("no proof link")
 
     if "?" in stripped:
         violations.append("contains a question (measured to lower reply rate)")

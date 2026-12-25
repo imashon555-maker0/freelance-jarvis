@@ -121,7 +121,7 @@ def run_sweep(
         problems: list[str] = []
         if not grounded_in_brief(draft, job):
             problems.append("named risk is not quoted from the brief")
-        problems.extend(lint(body, job))
+        problems.extend(lint(body, job, require_link=bool(profile.samples)))
 
         candidate.render = body
         candidate.violations = tuple(problems)

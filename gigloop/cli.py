@@ -133,7 +133,9 @@ def cmd_lint(args: argparse.Namespace) -> int:
     job: Job = Fixtures().fetch(1)[0]
     if args.job_id:
         job = next((j for j in Fixtures().fetch(100) if j.id == args.job_id), job)
-    problems = lint(path.read_text(encoding="utf-8"), job)
+    problems = lint(
+        path.read_text(encoding="utf-8"), job, require_link=bool(DEFAULT_PROFILE.samples)
+    )
     if not problems:
         print("clean: this draft is safe to send to a human")
         return 0

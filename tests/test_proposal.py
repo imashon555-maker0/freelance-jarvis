@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 from gigloop.fixtures import DEFAULT_PROFILE
 from gigloop.jobsources import Fixtures
-from gigloop.models import ProposalDraft
+from gigloop.models import ProposalDraft, Sample
 from gigloop.proposal import MAX_WORDS, MIN_WORDS, grounded_in_brief, lint, render
 
 JOB = Fixtures().fetch(1)[0]
@@ -69,10 +71,33 @@ def test_render_includes_sample_proof_and_steps() -> None:
         close_line="Happy to start with the first section as a milestone.",
         line=JOB.line,
     )
-    body = render(draft, DEFAULT_PROFILE, JOB)
-    assert "https://example.com/work/" in body
+    profile = replace(
+        DEFAULT_PROFILE,
+        samples=(
+            Sample(
+                label="SaaS one-pager",
+                url="https://example.com/work/saas-one-pager",
+                outcome="Figma to shipped in 2 days",
+            ),
+        ),
+    )
+    body = render(draft, profile, JOB)
+    assert "SaaS one-pager — Figma to shipped in 2 days: https://example.com/work/saas-one-pager" in body
     assert "1. Confirm breakpoints" in body
     assert "?" not in body
+
+
+def test_render_without_samples_has_no_link() -> None:
+    draft = ProposalDraft(
+        mirror_line="You need one page built from your Figma file, and the risk is mobile overlap.",
+        risk_quote="overlapping elements on small screens",
+        plan_steps=("Confirm breakpoints", "Build and test at 360px", "Hand over with screenshots"),
+        close_line="Happy to start with the first section as a milestone.",
+        line=JOB.line,
+    )
+    body = render(draft, DEFAULT_PROFILE, JOB)
+    assert "http" not in body
+    assert "no proof link" not in lint(body, JOB, require_link=bool(DEFAULT_PROFILE.samples))
 
 
 def test_risk_must_come_from_the_brief() -> None:

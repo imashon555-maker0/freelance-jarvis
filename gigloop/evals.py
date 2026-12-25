@@ -89,6 +89,13 @@ def eval_proposal_rules() -> Suite:
     )
     suite.add("a well-formed draft passes", not lint(good, job), "; ".join(lint(good, job)))
 
+    without_link = good.replace("https://example.com/work/figma-page ", "")
+    suite.add(
+        "allows no link when the profile has no samples",
+        not lint(without_link, job, require_link=False),
+        "; ".join(lint(without_link, job, require_link=False)),
+    )
+
     bad_cases = {
         "catches a greeting opener": "Hi there, " + good,
         "catches a question": good + " Should we start?",
@@ -168,10 +175,15 @@ def eval_gates(tmp: Path) -> Suite:
 def eval_profiles(profile: Profile) -> Suite:
     suite = Suite("profile readiness")
     suite.add("has skills", bool(profile.skills), f"{len(profile.skills)} skills")
+    samples_ok = all(
+        sample.label and sample.url.startswith(("http://", "https://"))
+        for sample in profile.samples
+    )
     suite.add(
-        "has at least 3 samples",
-        len(profile.samples) >= 3,
-        f"{len(profile.samples)} samples — replies need one proof link per proposal",
+        "proof samples, when added, are real links",
+        samples_ok,
+        f"{len(profile.samples)} samples"
+        + ("" if profile.samples else " (optional; proposals go out without a proof link)"),
     )
     suite.add(
         "every wedge is filled",
