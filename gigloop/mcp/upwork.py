@@ -41,6 +41,18 @@ from .transport import StreamableHttpTransport
 
 UPWORK_MCP_URL = "https://mcp.upwork.com/mcp"
 
+# The live `find_jobs` tool rejects any limit above 10 ("limit cannot exceed 10").
+MAX_FIND_JOBS_LIMIT = 10
+
+
+def _job_limit(limit: int) -> int:
+    """Clamp a requested job count to what the live server accepts."""
+    try:
+        value = int(limit)
+    except (TypeError, ValueError):
+        value = MAX_FIND_JOBS_LIMIT
+    return max(1, min(value, MAX_FIND_JOBS_LIMIT))
+
 # Deprecated names and the current name first: whichever the server lists is used.
 _TOOL_ALIASES: dict[str, tuple[str, ...]] = {
     "confirm_draft": ("confirm_preview", "confirm_draft"),
@@ -333,7 +345,7 @@ class UpworkMcpClient:
         self,
         *,
         days_posted: int = 1,
-        limit: int = 20,
+        limit: int = MAX_FIND_JOBS_LIMIT,
         verified_payment_only: bool = True,
         proposals_max: int | None = None,
         client_hires_min: int | None = None,
@@ -343,7 +355,7 @@ class UpworkMcpClient:
         params: dict[str, Any] = {
             "mode": "most_recent",
             "days_posted": days_posted,
-            "limit": limit,
+            "limit": _job_limit(limit),
         }
         if verified_payment_only:
             params["verified_payment_only"] = True
@@ -363,13 +375,13 @@ class UpworkMcpClient:
         self,
         query: str,
         *,
-        limit: int = 20,
+        limit: int = MAX_FIND_JOBS_LIMIT,
         sort: str = "recency",
         extra: dict[str, Any] | None = None,
         org_uid: str | None = None,
     ) -> list[dict[str, Any]]:
         """Keyword search. No date filter exists here — use recent_jobs for freshness."""
-        params: dict[str, Any] = {"query": query, "limit": limit, "sort": sort}
+        params: dict[str, Any] = {"query": query, "limit": _job_limit(limit), "sort": sort}
         params.update(extra or {})
         arguments: dict[str, Any] = {"action": "search", "params": params}
         if self._org(org_uid):
@@ -736,7 +748,7 @@ class UpworkJobSource(JobSource):
         self.skip_applied = skip_applied
         self.org_uid = org_uid
 
-    def fetch(self, limit: int = 30) -> list[Job]:
+    def fetch(self, limit: int = MAX_FIND_JOBS_LIMIT) -> list[Job]:
         records = self.client.recent_jobs(
             days_posted=self.days_posted, limit=limit, org_uid=self.org_uid
         )

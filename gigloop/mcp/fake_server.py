@@ -330,12 +330,14 @@ class FakeMcpServer:
                         self._json({"error": message}, status=400)
                         return
                     fake.calls.append((str(name), dict(args)))
+                    outcome = fake.tool_result(name, args)
+                    result: dict[str, Any] = {"structuredContent": outcome}
+                    if isinstance(outcome, dict) and outcome.get("error_code"):
+                        # The live server reports tool errors as isError with JSON text.
+                        result["isError"] = True
+                        result["content"] = [{"type": "text", "text": json.dumps(outcome)}]
                     self._json(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": request_id,
-                            "result": {"structuredContent": fake.tool_result(name, args)},
-                        }
+                        {"jsonrpc": "2.0", "id": request_id, "result": result}
                     )
                     return
 
@@ -409,6 +411,12 @@ class FakeMcpServer:
             if action == "get":
                 return {"job": {**JOBS[0], "created_date": minutes_ago(3)}}
             params = args.get("params") or {}
+            if params.get("limit") is not None and int(params["limit"]) > 10:
+                return {
+                    "error_code": "CLIENT",
+                    "reason": "limit cannot exceed 10",
+                    "status": "error",
+                }
             rows = []
             for index, job in enumerate(JOBS):
                 # Search rows carry no screening questions; only `get` does.

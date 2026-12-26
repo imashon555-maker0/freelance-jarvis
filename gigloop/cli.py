@@ -635,7 +635,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_search = up_sub.add_parser("search", help="date-filtered recent jobs, scored")
     p_search.add_argument("--days", type=int, default=1)
-    p_search.add_argument("--limit", type=int, default=20)
+    p_search.add_argument("--limit", type=int, default=10, help="job count, at most 10 (Upwork cap)")
     p_search.set_defaults(func=cmd_upwork_search)
 
     p_work = up_sub.add_parser(

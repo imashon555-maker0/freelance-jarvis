@@ -83,6 +83,28 @@ def test_recent_jobs_requests_the_date_filtered_mode(client) -> None:
     assert fake.drafts == {}
 
 
+def test_job_limit_is_clamped_to_the_server_cap(client) -> None:
+    upwork, fake = client
+    rows = upwork.recent_jobs(days_posted=1, limit=30)
+    assert len(rows) == 2
+    sent = fake.calls[-1][1]
+    assert sent["params"]["limit"] == 10
+
+
+def test_search_jobs_limit_is_clamped_to_ten(client) -> None:
+    upwork, fake = client
+    upwork.search_jobs("figma", limit=50)
+    assert fake.calls[-1][1]["params"]["limit"] == 10
+
+
+def test_fake_server_refuses_a_limit_above_ten_like_the_live_server(client) -> None:
+    upwork, _fake = client
+    # The fake server rejects limits above 10 the way the live one does, and
+    # _call_checked reports it as "find_jobs failed: {...}".
+    with pytest.raises(RuntimeError, match="limit cannot exceed 10"):
+        upwork._call_checked("find_jobs", action="search", params={"query": "x", "limit": 20})
+
+
 def test_source_skips_jobs_already_applied_to(client) -> None:
     upwork, _fake = client
     jobs = UpworkJobSource(upwork).fetch(limit=10)
