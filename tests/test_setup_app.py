@@ -62,6 +62,17 @@ def test_env_file_is_owner_only(tmp_path):
     assert env.stat().st_mode & 0o077 == 0
 
 
+def test_run_decodes_child_output_even_when_it_is_not_valid_utf8(tmp_path):
+    import sys
+
+    session = SetupSession(tmp_path)
+    code = "import sys; sys.stdout.buffer.write(b'progress ' + b'x' * 37 + b'\\x8f\\n')"
+
+    assert session._run([sys.executable, "-c", code]) == 0
+    logged = [line["text"] for line in session.state()["log"]]
+    assert any("progress " + "x" * 37 in text for text in logged)
+
+
 def test_env_windows_lock_uses_only_the_current_user_sid(tmp_path):
     from setup_app import envfile
 
