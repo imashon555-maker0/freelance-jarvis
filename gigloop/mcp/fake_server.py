@@ -53,10 +53,38 @@ JOBS: list[dict[str, Any]] = [
 ]
 
 
+FULL_TOOLS: tuple[str, ...] = (
+    "upwork__list_accounts",
+    "upwork__find_jobs",
+    "upwork__manage_proposals",
+    "upwork__confirm_preview",
+    "upwork__get_preview",
+    "upwork__get_messages",
+    "upwork__send_message",
+    "upwork__list_contracts",
+    "upwork__list_milestones",
+    "upwork__start_attachment_upload",
+    "upwork__get_upload_status",
+    "upwork__confirm_attachment_upload",
+    "upwork__submit_milestones",
+    "upwork__list_freelancer_proposals",
+    "upwork__get_freelancer_dashboard",
+)
+COMPACT_TOOLS: tuple[str, ...] = (
+    "upwork__list_accounts",
+    "upwork__search_tools",
+    "upwork__execute_tool",
+    "upwork__get_tool_help",
+)
+
+
 class FakeMcpServer:
     def __init__(self) -> None:
         self.server: HTTPServer | None = None
         self.thread: threading.Thread | None = None
+        # Compact (search and execute) mode, like the live server's set_tool_mode.
+        self.compact = False
+        self.calls: list[tuple[str, dict[str, Any]]] = []
         self.codes: dict[str, dict[str, Any]] = {}
         self.confirmed: list[str] = []
         self.drafts: dict[str, dict[str, Any]] = {}
@@ -276,20 +304,17 @@ class FakeMcpServer:
                     return
 
                 if method == "tools/list":
+                    exposed = COMPACT_TOOLS if fake.compact else FULL_TOOLS
                     self._json(
                         {
                             "jsonrpc": "2.0",
                             "id": request_id,
-                                                            "result": {
-                                    "tools": [
-                                        {"name": "find_jobs", "description": "search jobs"},
-                                        {"name": "manage_proposals", "description": "preview"},
-                                        {"name": "confirm_draft", "description": "submit"},
-                                        {"name": "get_messages", "description": "rooms and messages"},
-                                        {"name": "send_message", "description": "send a message"},
-                                        {"name": "list_contracts", "description": "contracts"},
-                                    ]
-                                },
+                            "result": {
+                                "tools": [
+                                    {"name": name, "description": name.removeprefix("upwork__")}
+                                    for name in exposed
+                                ]
+                            },
                         }
                     )
                     return
@@ -298,6 +323,13 @@ class FakeMcpServer:
                     params = payload.get("params") or {}
                     name = params.get("name")
                     args = params.get("arguments") or {}
+                    exposed = COMPACT_TOOLS if fake.compact else FULL_TOOLS
+                    if name not in exposed:
+                        # The live server refuses names it did not list, with HTTP 400.
+                        message = f"invalid tool name {name}: invalid resource name: {name}"
+                        self._json({"error": message}, status=400)
+                        return
+                    fake.calls.append((str(name), dict(args)))
                     self._json(
                         {
                             "jsonrpc": "2.0",
@@ -350,6 +382,28 @@ class FakeMcpServer:
         def minutes_ago(minutes: int) -> str:
             return (datetime.now(tz=timezone.utc) - timedelta(minutes=minutes)).isoformat()
 
+        if name and name.startswith("upwork__"):
+            name = name.removeprefix("upwork__")
+
+        if name == "execute_tool":
+            # Compact mode forwards every tool through execute_tool.
+            return self.tool_result(
+                str(args.get("tool_name") or ""),
+                {"action": args.get("action"), "params": args.get("params") or {}},
+            )
+
+        if name == "list_accounts":
+            return {
+                "accounts": [
+                    {
+                        "org_uid": "org-1",
+                        "name": "Fake Freelancer",
+                        "role": "TALENT",
+                        "role_label": "Freelancer",
+                    }
+                ]
+            }
+
         if name == "find_jobs":
             action = args.get("action")
             if action == "get":
@@ -363,22 +417,29 @@ class FakeMcpServer:
             return {"jobs": rows, "params_echo": params}
 
         if name == "manage_proposals":
-            draft_id = f"draft-{len(self.drafts) + 1}"
+            draft_id = f"preview-{len(self.drafts) + 1}"
             self.drafts[draft_id] = args.get("params") or {}
-            return {"preview": True, "draft_id": draft_id, "connects_cost": 12}
+            return {
+                "preview": True,
+                "preview_id": draft_id,
+                "type": "proposal",
+                "connects_cost": 12,
+            }
 
-        if name == "confirm_draft":
+        if name == "confirm_preview":
             params = args.get("params") or {}
-            draft_id = str(params.get("draft_id") or args.get("draft_id") or "")
+            draft_id = str(
+                params.get("preview_id") or params.get("draft_id") or args.get("draft_id") or ""
+            )
             if draft_id in self.milestone_drafts:
                 if self.milestone_confirm_result is not None:
                     return self.milestone_confirm_result
                 self.submitted_milestones.append(draft_id)
-                return {"submitted": True, "draft_id": draft_id}
+                return {"submitted": True, "preview_id": draft_id}
             if draft_id not in self.drafts:
-                return {"error": "unknown draft_id"}
+                return {"error": "unknown preview_id"}
             self.confirmed.append(draft_id)
-            return {"submitted": True, "draft_id": draft_id}
+            return {"submitted": True, "preview_id": draft_id}
 
         if name == "list_milestones":
             contract_id = str((args.get("params") or {}).get("contract_id") or "")
@@ -425,7 +486,7 @@ class FakeMcpServer:
                 "message": str(params.get("message") or ""),
                 "attachments": list(params.get("attachments") or []),
             }
-            return {"preview": True, "draft_id": draft_id, "type": "milestone_submit"}
+            return {"preview": True, "preview_id": draft_id, "type": "milestone_submit"}
 
         if name == "list_freelancer_proposals":
             return {"invitations": []}

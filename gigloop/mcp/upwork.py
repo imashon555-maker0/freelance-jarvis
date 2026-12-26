@@ -4,9 +4,15 @@ Endpoint: `mcp.upwork.com/mcp` (OAuth 2.1, free with any Upwork account).
 
 The tool surface, as documented by Upwork's own agent plugin:
   find_jobs            actions: search | smart_search | get
-  manage_proposals     actions: create (preview + draft_id) — never submits
-  confirm_draft        type=proposal, draft_id=… → submits
+  manage_proposals     actions: create (preview + draft_id / preview_id) — never submits
+  confirm_preview      type=proposal, preview_id=… → submits (confirm_draft is the old alias)
   list_freelancer_proposals, get_freelancer_dashboard, get_job_posting, …
+
+The live server does not always register the bare names above: it advertises them
+namespaced (`upwork__find_jobs`, …) and can run in compact mode where only
+`list_accounts`, `search_tools`, `execute_tool` and `get_tool_help` exist. So tool names
+are resolved from `tools/list` once, and every call carries the `org_uid` that
+`list_accounts` returns (the server's documented first step).
 
 Two things that matter for us:
 
@@ -34,6 +40,35 @@ from ..scoring import detect_line
 from .transport import StreamableHttpTransport
 
 UPWORK_MCP_URL = "https://mcp.upwork.com/mcp"
+
+# Deprecated names and the current name first: whichever the server lists is used.
+_TOOL_ALIASES: dict[str, tuple[str, ...]] = {
+    "confirm_draft": ("confirm_preview", "confirm_draft"),
+    "get_draft": ("get_preview", "get_draft"),
+}
+
+
+def _bare(name: str) -> str:
+    """`upwork__find_jobs` and `find_jobs` are the same tool for our purposes."""
+    return name.rsplit("__", 1)[-1]
+
+
+def _accounts_from(payload: Any) -> list[dict[str, Any]]:
+    """Account rows from a `list_accounts` response, whatever wrapper the server uses."""
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if isinstance(payload, dict):
+        for key in ("accounts", "items", "results", "data"):
+            value = payload.get(key)
+            if isinstance(value, dict):
+                found = _accounts_from(value)
+                if found:
+                    return found
+            if isinstance(value, list) and value:
+                return [row for row in value if isinstance(row, dict)]
+        if payload.get("org_uid") or payload.get("orgUid"):
+            return [payload]
+    return []
 
 
 def _to_minutes_ago(value: Any) -> int:
@@ -187,13 +222,89 @@ class UpworkMcpClient:
     def __init__(self, transport: StreamableHttpTransport, *, org_uid: str | None = None) -> None:
         self.transport = transport
         self.org_uid = org_uid
+        self._names: dict[str, str] | None = None
+        self._account_loaded = False
+        self._account: dict[str, Any] | None = None
 
     # --- discovery --------------------------------------------------------
     def tools(self) -> list[dict[str, Any]]:
         return self.transport.list_tools()
 
+    def _names_map(self) -> dict[str, str]:
+        """Bare tool name -> the exact name this server advertises."""
+        if self._names is None:
+            names: dict[str, str] = {}
+            try:
+                tools = self.tools()
+            except Exception:  # a failed list must not block the call itself
+                return {}
+            for tool in tools:
+                name = str(tool.get("name") or "") if isinstance(tool, dict) else ""
+                if name:
+                    names.setdefault(_bare(name), name)
+            if names:
+                self._names = names
+        return self._names or {}
+
+    def _live_name(self, tool: str) -> str | None:
+        names = self._names_map()
+        for candidate in _TOOL_ALIASES.get(tool, (tool,)):
+            if candidate in names:
+                return names[candidate]
+        return None
+
     def _call(self, tool: str, **arguments: Any) -> dict[str, Any]:
+        resolved = self._live_name(tool)
+        if resolved is not None:
+            return self.transport.call_tool(resolved, arguments)
+        names = self._names_map()
+        if "execute_tool" in names:
+            return self._call_via_execute(tool, arguments, names["execute_tool"])
+        # The listing was unavailable or did not help: send the documented name.
         return self.transport.call_tool(tool, arguments)
+
+    def _call_via_execute(
+        self, tool: str, arguments: dict[str, Any], execute_name: str
+    ) -> dict[str, Any]:
+        """Compact (search and execute) mode: every tool goes through `execute_tool`."""
+        forwarded: dict[str, Any] = {"tool_name": tool, "params": arguments.get("params") or {}}
+        action = arguments.get("action")
+        if action is not None:
+            forwarded["action"] = action
+        org = arguments.get("org_uid") or self._org(None)
+        if org:
+            forwarded["org_uid"] = org
+        role = self._role()
+        if role:
+            forwarded["role"] = role
+        return self.transport.call_tool(execute_name, forwarded)
+
+    # --- accounts ---------------------------------------------------------
+    def accounts(self) -> list[dict[str, Any]]:
+        """Accounts this login can act as. The server's documented first call."""
+        return _accounts_from(self._unwrap(self._call_checked("list_accounts")))
+
+    def _account_row(self) -> dict[str, Any] | None:
+        if not self._account_loaded:
+            self._account_loaded = True
+            try:
+                rows = self.accounts()
+            except Exception:  # no account list: calls still go out without org_uid
+                rows = []
+            chosen = None
+            for row in rows:
+                if str(row.get("role") or "").upper() in ("TALENT", "FL_AGENCY"):
+                    chosen = row
+                    break
+            if chosen is None and rows:
+                chosen = rows[0]
+            self._account = chosen
+        return self._account
+
+    def _role(self) -> str | None:
+        account = self._account_row()
+        role = str(account.get("role") or "").strip() if account else ""
+        return role or None
 
     def _call_checked(self, tool: str, **arguments: Any) -> dict[str, Any]:
         raw = self._call(tool, **arguments)
@@ -242,8 +353,8 @@ class UpworkMcpClient:
             params["client_hires_min"] = client_hires_min
 
         arguments: dict[str, Any] = {"action": "smart_search", "params": params}
-        if org_uid:
-            arguments["org_uid"] = org_uid
+        if self._org(org_uid):
+            arguments["org_uid"] = self._org(org_uid)
 
         payload = self._unwrap(self._call_checked("find_jobs", **arguments))
         return _records(payload)
@@ -261,15 +372,16 @@ class UpworkMcpClient:
         params: dict[str, Any] = {"query": query, "limit": limit, "sort": sort}
         params.update(extra or {})
         arguments: dict[str, Any] = {"action": "search", "params": params}
-        if org_uid:
-            arguments["org_uid"] = org_uid
+        if self._org(org_uid):
+            arguments["org_uid"] = self._org(org_uid)
         return _records(self._unwrap(self._call_checked("find_jobs", **arguments)))
 
     def get_job(self, job_reference: str) -> dict[str, Any]:
         """Accepts a numeric id, a ~02… ciphertext, or a full job URL."""
-        payload = self._unwrap(
-            self._call_checked("find_jobs", action="get", params={"id": job_reference})
-        )
+        arguments: dict[str, Any] = {"action": "get", "params": {"id": job_reference}}
+        if self._org(None):
+            arguments["org_uid"] = self._org(None)
+        payload = self._unwrap(self._call_checked("find_jobs", **arguments))
         _raise_on_error_payload("find_jobs", payload)
         if isinstance(payload, dict) and isinstance(payload.get("job"), dict):
             return payload["job"]
@@ -303,19 +415,23 @@ class UpworkMcpClient:
             params["milestone"] = milestone
         if team_org_id:
             params["team_org_id"] = team_org_id
-        return self._unwrap(
-            self._call_checked("manage_proposals", action="create", params=params)
-        )
+        arguments: dict[str, Any] = {"action": "create", "params": params}
+        if self._org(None):
+            arguments["org_uid"] = self._org(None)
+        return self._unwrap(self._call_checked("manage_proposals", **arguments))
 
     def confirm_proposal(self, draft_id: str) -> dict[str, Any]:
         """Step 2 — the only call that spends Connects. Our gate guards this."""
         return self.confirm_draft("proposal", draft_id)
 
     def confirm_draft(self, draft_type: str, draft_id: str) -> dict[str, Any]:
-        """Confirm a prepared draft. `action=confirm`, `type`, `draft_id` per the schema."""
+        """Confirm a prepared preview. `confirm_preview` takes `preview_id`; the old
+        `confirm_draft` alias takes `draft_id`."""
+        live = self._live_name("confirm_draft")
+        id_key = "preview_id" if live is None or _bare(live) == "confirm_preview" else "draft_id"
         arguments: dict[str, Any] = {
             "action": "confirm",
-            "params": {"type": str(draft_type), "draft_id": str(draft_id)},
+            "params": {"type": str(draft_type), id_key: str(draft_id)},
         }
         if self._org(None):
             arguments["org_uid"] = self._org(None)
@@ -323,11 +439,10 @@ class UpworkMcpClient:
 
     def pending_invitation(self, job_id: str) -> bool:
         """Invitations cannot be 'applied' to; apply would be the wrong call."""
-        payload = self._unwrap(
-            self._call_checked(
-                "list_freelancer_proposals", action="invitations", params={"limit": 50}
-            )
-        )
+        arguments: dict[str, Any] = {"action": "invitations", "params": {"limit": 50}}
+        if self._org(None):
+            arguments["org_uid"] = self._org(None)
+        payload = self._unwrap(self._call_checked("list_freelancer_proposals", **arguments))
         for record in _records(payload):
             reference = str(record.get("job_id") or record.get("job_reference") or "")
             if reference == str(job_id):
@@ -335,13 +450,23 @@ class UpworkMcpClient:
         return False
 
     def dashboard(self) -> dict[str, Any]:
-        return self._unwrap(
-            self._call_checked("get_freelancer_dashboard", action="check")
-        )
+        arguments: dict[str, Any] = {"action": "check"}
+        if self._org(None):
+            arguments["org_uid"] = self._org(None)
+        return self._unwrap(self._call_checked("get_freelancer_dashboard", **arguments))
 
     # --- client messages --------------------------------------------------
     def _org(self, org_uid: str | None) -> str | None:
-        return org_uid or self.org_uid
+        if org_uid:
+            return org_uid
+        if self.org_uid:
+            return self.org_uid
+        account = self._account_row()
+        if account:
+            value = account.get("org_uid") or account.get("orgUid") or account.get("organization_id")
+            if isinstance(value, (str, int)) and str(value).strip():
+                return str(value).strip()
+        return None
 
     def list_rooms(
         self,

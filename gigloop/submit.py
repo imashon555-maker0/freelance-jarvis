@@ -122,10 +122,13 @@ def submit_action(*, client: ProposalClient, action: PendingAction, db: Database
         except Exception as exc:  # surface the reason to the human
             raise SubmitError("preview", str(exc)) from exc
 
-        if not isinstance(preview, dict) or not preview.get("draft_id"):
+        preview_id = ""
+        if isinstance(preview, dict):
+            preview_id = str(preview.get("draft_id") or preview.get("preview_id") or "")
+        if not preview_id:
             raise SubmitError("preview", f"no draft_id in the preview response: {preview!r}")
 
-        draft_id = str(preview["draft_id"])
+        draft_id = preview_id
         # Persist before confirming: a crash here must not orphan the draft.
         db.update_payload(
             action.id, {"draft_id": draft_id, "connects_cost": preview.get("connects_cost")}

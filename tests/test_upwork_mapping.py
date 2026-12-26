@@ -98,12 +98,16 @@ def test_create_is_a_preview_and_confirm_is_separate(client) -> None:
         charged_amount=350.0,
     )
     assert preview["preview"] is True
-    draft_id = preview["draft_id"]
+    draft_id = preview["preview_id"]
     assert fake.confirmed == []  # nothing submitted by create
 
     confirmed = upwork.confirm_proposal(draft_id)
     assert confirmed["submitted"] is True
     assert fake.confirmed == [draft_id]
+    # confirm_preview takes preview_id, not the old draft_id key.
+    confirm_args = fake.calls[-1][1]
+    assert fake.calls[-1][0] == "upwork__confirm_preview"
+    assert confirm_args["params"]["preview_id"] == draft_id
 
 
 def test_cover_letter_length_is_checked_before_the_network(client) -> None:
@@ -138,6 +142,38 @@ def test_screening_questions_map_from_strings_and_objects() -> None:
         }
     )
     assert objects.screening_questions == ("Years?", "Start date?")
+
+
+def test_client_uses_the_namespaced_tools_the_server_lists(client) -> None:
+    upwork, fake = client
+    rows = upwork.recent_jobs(days_posted=1, limit=5)
+    assert len(rows) == 2
+    names = [name for name, _args in fake.calls]
+    # list_accounts comes first, so every later call carries its org_uid.
+    assert names == ["upwork__list_accounts", "upwork__find_jobs"]
+    assert fake.calls[1][1]["org_uid"] == "org-1"
+
+
+def test_server_refuses_a_tool_name_it_did_not_list(client) -> None:
+    from gigloop.mcp.transport import McpError
+
+    upwork, _fake = client
+    with pytest.raises(McpError, match="invalid tool name find_jobs"):
+        upwork.transport.call_tool("find_jobs", {"action": "search"})
+
+
+def test_client_works_in_compact_search_and_execute_mode(client) -> None:
+    upwork, fake = client
+    fake.compact = True
+    rows = upwork.recent_jobs(days_posted=1, limit=5)
+    assert len(rows) == 2
+    names = [name for name, _args in fake.calls]
+    assert names == ["upwork__list_accounts", "upwork__execute_tool"]
+    forwarded = fake.calls[1][1]
+    assert forwarded["tool_name"] == "find_jobs"
+    assert forwarded["action"] == "smart_search"
+    assert forwarded["org_uid"] == "org-1"
+    assert forwarded["role"] == "TALENT"
 
 
 def test_job_source_reads_screening_questions_from_the_detail_call(client) -> None:

@@ -36,14 +36,17 @@ def test_list_tools(server: FakeMcpServer) -> None:
         server.mcp_url, token_provider=lambda: "fake-access-token"
     )
     names = {tool["name"] for tool in transport.list_tools()}
-    assert {"find_jobs", "manage_proposals", "confirm_draft"} <= names
+    # The live server namespaces its tools (upwork__*), so the fake does too.
+    assert {"upwork__find_jobs", "upwork__manage_proposals", "upwork__confirm_preview"} <= names
 
 
 def test_call_tool_returns_structured_content(server: FakeMcpServer) -> None:
     transport = StreamableHttpTransport(
         server.mcp_url, token_provider=lambda: "fake-access-token"
     )
-    result = transport.call_tool("find_jobs", {"action": "search", "params": {"query": "x"}})
+    result = transport.call_tool(
+        "upwork__find_jobs", {"action": "search", "params": {"query": "x"}}
+    )
     assert "structuredContent" in result
     assert isinstance(result["structuredContent"]["jobs"], list)
 
