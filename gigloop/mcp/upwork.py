@@ -449,13 +449,17 @@ class UpworkMcpClient:
             arguments["org_uid"] = self._org(None)
         return self._unwrap(self._call_checked("confirm_draft", **arguments))
 
-    def pending_invitation(self, job_id: str) -> bool:
-        """Invitations cannot be 'applied' to; apply would be the wrong call."""
+    def invitations(self) -> list[dict[str, Any]]:
+        """Client invitations: warm leads. Tolerant of whichever keys the server uses."""
         arguments: dict[str, Any] = {"action": "invitations", "params": {"limit": 50}}
         if self._org(None):
             arguments["org_uid"] = self._org(None)
         payload = self._unwrap(self._call_checked("list_freelancer_proposals", **arguments))
-        for record in _records(payload):
+        return _records(payload)
+
+    def pending_invitation(self, job_id: str) -> bool:
+        """Invitations cannot be 'applied' to; apply would be the wrong call."""
+        for record in self.invitations():
             reference = str(record.get("job_id") or record.get("job_reference") or "")
             if reference == str(job_id):
                 return True
@@ -730,6 +734,51 @@ def _records(
     return []
 
 
+def connects_balance(dashboard: Any) -> float | None:
+    """Connects balance from a dashboard response, whichever key it uses."""
+    if not isinstance(dashboard, dict):
+        return None
+    keys = (
+        "connects",
+        "connects_balance",
+        "connectsBalance",
+        "available_connects",
+        "availableConnects",
+        "connects_available",
+        "balance",
+    )
+    for key in keys:
+        value = dashboard.get(key)
+        number = _as_number(value)
+        if number is not None:
+            return number
+    for value in dashboard.values():
+        if isinstance(value, dict):
+            found = connects_balance(value)
+            if found is not None:
+                return found
+    return None
+
+
+def _as_number(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        cleaned = value.strip().lstrip("$").replace(",", "")
+        try:
+            return float(cleaned)
+        except ValueError:
+            return None
+    if isinstance(value, dict):
+        for key in ("amount", "value", "displayValue", "count"):
+            number = _as_number(value.get(key))
+            if number is not None:
+                return number
+    return None
+
+
 class UpworkJobSource(JobSource):
     """`JobSource` over the live MCP server, ready for `run_sweep`."""
 
@@ -742,21 +791,70 @@ class UpworkJobSource(JobSource):
         days_posted: int = 1,
         skip_applied: bool = True,
         org_uid: str | None = None,
+        verified_payment_only: bool = True,
+        keywords: tuple[str, ...] = (),
     ) -> None:
         self.client = client
-        self.days_posted = days_posted
+        self.days_posted = max(1, int(days_posted))
         self.skip_applied = skip_applied
         self.org_uid = org_uid
+        self.verified_payment_only = verified_payment_only
+        self.keywords = tuple(keywords)
 
     def fetch(self, limit: int = MAX_FIND_JOBS_LIMIT) -> list[Job]:
         records = self.client.recent_jobs(
-            days_posted=self.days_posted, limit=limit, org_uid=self.org_uid
+            days_posted=self.days_posted,
+            limit=limit,
+            org_uid=self.org_uid,
+            verified_payment_only=self.verified_payment_only,
         )
         jobs: list[Job] = []
+        seen: set[str] = set()
         for record in records:
             if self.skip_applied and record.get("applied"):
                 continue
-            jobs.append(job_from_upwork_record(record))
+            job = job_from_upwork_record(record)
+            if job.id in seen:
+                continue
+            seen.add(job.id)
+            jobs.append(job)
+        # Keyword search has no date filter, so keep only jobs inside the day window.
+        max_minutes = self.days_posted * 24 * 60 + 5
+        for keyword in self.keywords:
+            try:
+                rows = self.client.search_jobs(keyword, limit=limit, org_uid=self.org_uid)
+            except Exception:  # one bad keyword search must not lose the others
+                continue
+            for record in rows:
+                if self.skip_applied and record.get("applied"):
+                    continue
+                job = job_from_upwork_record(record)
+                if job.id in seen or job.posted_minutes_ago > max_minutes:
+                    continue
+                seen.add(job.id)
+                jobs.append(job)
+        return jobs
+
+    def fetch_invitations(self, limit: int = MAX_FIND_JOBS_LIMIT) -> list[Job]:
+        """Client invitations as jobs marked `invited`; skipped when already applied."""
+        jobs: list[Job] = []
+        seen: set[str] = set()
+        for record in self.client.invitations():
+            if not isinstance(record, dict):
+                continue
+            source = record
+            nested = record.get("job")
+            if isinstance(nested, dict):
+                source = {**nested, **{k: v for k, v in record.items() if k != "job"}}
+            if self.skip_applied and source.get("applied"):
+                continue
+            job = job_from_upwork_record(source)
+            if job.id == "unknown" or job.id in seen:
+                continue
+            seen.add(job.id)
+            jobs.append(replace(job, invited=True))
+            if len(jobs) >= limit:
+                break
         return jobs
 
     def detail(self, job: Job) -> Job:

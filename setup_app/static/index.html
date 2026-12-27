@@ -168,6 +168,44 @@
         <label for="url">Ollama endpoint</label>
         <input id="url" name="url" placeholder="http://127.0.0.1:11434/v1" spellcheck="false">
       </div>
+      <div class="field">
+        <label for="floorhourly">Lowest hourly rate (USD)</label>
+        <input id="floorhourly" name="floorhourly" placeholder="30" spellcheck="false">
+        <p class="hint">Hourly jobs below this rate score zero on value.</p>
+      </div>
+      <div class="field">
+        <label for="floorfixed">Lowest fixed price (USD)</label>
+        <input id="floorfixed" name="floorfixed" placeholder="150" spellcheck="false">
+        <p class="hint">Fixed jobs below this price score zero on value.</p>
+      </div>
+      <div class="field">
+        <label for="threshold">Score threshold (1 to 5)</label>
+        <input id="threshold" name="threshold" placeholder="4.0" spellcheck="false">
+        <p class="hint">Only jobs at or above this score reach your phone. Lower it to see more jobs.</p>
+      </div>
+      <div class="field">
+        <label for="days">Job search: days back</label>
+        <input id="days" name="days" placeholder="1" spellcheck="false">
+        <p class="hint">The bot reads the 10 newest jobs per call from this many days. Bigger = more jobs.</p>
+      </div>
+      <div class="field">
+        <label for="verified">Verified payment only (1 = yes, 0 = no)</label>
+        <input id="verified" name="verified" placeholder="1" spellcheck="false">
+        <p class="hint">0 gives more jobs, but more risky clients.</p>
+      </div>
+      <div class="field">
+        <label for="keywords">Extra keyword searches</label>
+        <input id="keywords" name="keywords" placeholder="figma, csv, product description" spellcheck="false">
+        <p class="hint">Comma-separated words. Each word adds up to 10 jobs from the same day window.</p>
+      </div>
+      <div class="field">
+        <label for="qstart">Quiet hours start (HH:MM)</label>
+        <input id="qstart" name="qstart" placeholder="23:00" spellcheck="false">
+      </div>
+      <div class="field">
+        <label for="qend">Quiet hours end (HH:MM)</label>
+        <input id="qend" name="qend" placeholder="07:00" spellcheck="false">
+      </div>
       <div class="row">
         <span class="saved" id="saved"></span>
         <button type="submit" class="primary" id="save">Save settings</button>
@@ -294,6 +332,14 @@
       document.getElementById("ids").value = values.allowed_user_ids || "";
       document.getElementById("model").value = values.model_main || "";
       document.getElementById("url").value = values.ollama_base_url || "";
+      document.getElementById("floorhourly").value = values.rate_floor_hourly || "";
+      document.getElementById("floorfixed").value = values.rate_floor_fixed || "";
+      document.getElementById("threshold").value = values.score_threshold || "";
+      document.getElementById("days").value = values.upwork_days_posted || "";
+      document.getElementById("verified").value = values.upwork_verified_payment_only || "";
+      document.getElementById("keywords").value = values.upwork_search_keywords || "";
+      document.getElementById("qstart").value = values.quiet_start || "";
+      document.getElementById("qend").value = values.quiet_end || "";
       firstRender = false;
     }
     if (values.telegram_token_set) {
@@ -375,7 +421,15 @@
     var patch = {
       allowed_user_ids: document.getElementById("ids").value.trim(),
       model_main: document.getElementById("model").value.trim(),
-      ollama_base_url: document.getElementById("url").value.trim()
+      ollama_base_url: document.getElementById("url").value.trim(),
+      rate_floor_hourly: document.getElementById("floorhourly").value.trim(),
+      rate_floor_fixed: document.getElementById("floorfixed").value.trim(),
+      score_threshold: document.getElementById("threshold").value.trim(),
+      upwork_days_posted: document.getElementById("days").value.trim(),
+      upwork_verified_payment_only: document.getElementById("verified").value.trim(),
+      upwork_search_keywords: document.getElementById("keywords").value.trim(),
+      quiet_start: document.getElementById("qstart").value.trim(),
+      quiet_end: document.getElementById("qend").value.trim()
     };
     var token = document.getElementById("token").value.trim();
     if (token) patch.telegram_token = token;

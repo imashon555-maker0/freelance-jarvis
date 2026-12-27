@@ -11,6 +11,7 @@ rejects and the numbers are ours.
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 
 from .config import Settings
 from .models import DATA, WEB, WRITING, Job, Profile, ScoreBreakdown
@@ -160,6 +161,16 @@ def score_job(job: Job, profile: Profile, settings: Settings) -> ScoreBreakdown:
 
 def is_worth_a_connect(score: ScoreBreakdown, settings: Settings) -> bool:
     return (not score.rejected) and score.total >= settings.score_threshold
+
+
+def with_fit(score: ScoreBreakdown, fit: float) -> ScoreBreakdown:
+    """Same job, same other parts, only the fit changes (model-refined score)."""
+    fit = max(0.0, min(1.0, float(fit)))
+    total = 5.0 * (
+        0.30 * fit + 0.20 * score.client + 0.20 * score.clarity
+        + 0.15 * score.freshness + 0.15 * score.value
+    )
+    return replace(score, fit=round(fit, 3), total=round(min(5.0, total), 2))
 
 
 def detect_line(job: Job) -> str:

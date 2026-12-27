@@ -22,6 +22,14 @@ from typing import Any, Protocol
 
 from .approval import ApprovalGate
 from .db import Database
+from .followups import (
+    FOLLOWUP_AFTER_SECONDS,
+    FOLLOWUP_PURPOSE,
+    REVIEW_PURPOSE,
+    followup_text,
+    propose_followup,
+    review_request_text,
+)
 from .llm import ModelClient
 from .models import PendingAction
 from .submit import SubmitError
@@ -219,6 +227,7 @@ def propose_delivery(
             "No delivery card queued: a delivery for this milestone is already open "
             f"({existing[0].id}). Use the existing card."
         )
+    checks = result.gate.checks if result.gate is not None else ()
     action = gate.propose(
         kind="delivery",
         job_id=contract_id,
@@ -229,6 +238,8 @@ def propose_delivery(
             "milestone_label": active["label"],
             "workspace": str(result.workspace),
             "files": list(result.files),
+            "checks_passed": sum(1 for check in checks if check.passed),
+            "checks_total": len(checks),
         },
         render=result.report(),
     )
@@ -395,10 +406,20 @@ def poll_deliveries(
 
 
 def poll_status(
-    *, client: DeliveryClient, db: Database, chat_id: int
-) -> list[Notice]:
-    """Check submitted milestones. One Telegram message when the client releases payment."""
-    notices: list[Notice] = []
+    *,
+    client: DeliveryClient,
+    db: Database,
+    chat_id: int,
+    gate: ApprovalGate | None = None,
+    now: float | None = None,
+) -> list[PendingAction | Notice]:
+    """Check submitted milestones. Send one message when the client releases payment.
+
+    With `gate`, also queue one reply card after payment (a review request) and one
+    follow-up card when a submitted milestone stays unpaid for 3 days. Both need a tap.
+    """
+    moment = now if now is not None else time.time()
+    notices: list[PendingAction | Notice] = []
     for action in db.actions_with_status("delivery_submit", "approved"):
         payload = dict(action.payload)
         if payload.get("submit_state") not in {"submitted", "action_required"}:
@@ -420,10 +441,10 @@ def poll_status(
         state = found.get("state") or ""
         if payload.get("last_state") != state:
             db.update_payload(action.id, {"last_state": state})
+        label = str(payload.get("milestone_label") or milestone_id)
         if _state_key(state) in RELEASED_MILESTONE_STATES:
             db.update_payload(action.id, {"paid_notified": True})
             db.record(contract_id, "delivery", "payment_released", f"{milestone_id} {state}")
-            label = str(payload.get("milestone_label") or milestone_id)
             notices.append(
                 Notice(
                     chat_id=action.chat_id or chat_id,
@@ -433,6 +454,42 @@ def poll_status(
                     ),
                 )
             )
+            if gate is not None and not payload.get("review_asked"):
+                db.update_payload(action.id, {"review_asked": True})
+                review, _note = propose_followup(
+                    client=client,
+                    db=db,
+                    gate=gate,
+                    contract_id=contract_id,
+                    milestone_label=label,
+                    chat_id=action.chat_id or chat_id,
+                    purpose=REVIEW_PURPOSE,
+                    text=review_request_text(),
+                    preview="(payment released — optional review request)",
+                )
+                if review is not None:
+                    notices.append(review)
+            continue
+        if gate is not None and not payload.get("followup_asked"):
+            submitted_at = float(payload.get("submitted_at") or 0)
+            if not submitted_at:
+                # Old submissions start the clock now rather than firing at once.
+                db.update_payload(action.id, {"submitted_at": moment})
+            elif moment - submitted_at >= FOLLOWUP_AFTER_SECONDS:
+                db.update_payload(action.id, {"followup_asked": True})
+                nudge, _note = propose_followup(
+                    client=client,
+                    db=db,
+                    gate=gate,
+                    contract_id=contract_id,
+                    milestone_label=label,
+                    chat_id=action.chat_id or chat_id,
+                    purpose=FOLLOWUP_PURPOSE,
+                    text=followup_text(),
+                    preview="(3 days since delivery — follow-up reminder)",
+                )
+                if nudge is not None:
+                    notices.append(nudge)
     return notices
 
 
@@ -495,6 +552,7 @@ def submit_delivery(
         response = client.confirm_draft(preview_type, draft_id)
     except Exception as exc:  # ambiguous: never retried automatically
         raise SubmitError("confirm", str(exc), draft_id=draft_id) from exc
+    db.update_payload(action.id, {"submitted_at": time.time()})
     return DeliveryReceipt(
         action_id=action.id,
         draft_id=draft_id,

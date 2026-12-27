@@ -51,6 +51,26 @@ CREATE TABLE IF NOT EXISTS seen_messages (
     room_id    TEXT NOT NULL,
     first_seen REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS job_log (
+    job_id    TEXT PRIMARY KEY,
+    at        REAL NOT NULL,
+    title     TEXT NOT NULL DEFAULT '',
+    url       TEXT NOT NULL DEFAULT '',
+    line      TEXT NOT NULL DEFAULT '',
+    budget    TEXT NOT NULL DEFAULT '',
+    hires     INTEGER NOT NULL DEFAULT 0,
+    minutes   INTEGER NOT NULL DEFAULT 0,
+    score     REAL NOT NULL DEFAULT 0,
+    status    TEXT NOT NULL DEFAULT '',
+    note      TEXT NOT NULL DEFAULT '',
+    breakdown TEXT NOT NULL DEFAULT '{}'
+);
 """
 
 
@@ -122,6 +142,114 @@ class Database:
         """Let the next sweep retry a job whose drafting failed (e.g. model was down)."""
         self.conn.execute("DELETE FROM seen_jobs WHERE job_id = ?", (job_id,))
         self.conn.commit()
+
+    def clear_seen_jobs(self) -> int:
+        """Forget every seen job so the next sweep scores them again under new floors."""
+        cursor = self.conn.execute("DELETE FROM seen_jobs")
+        self.conn.commit()
+        return cursor.rowcount
+
+    # --- small key/value state (pause flag, daily summary day) --------------
+    def get_state(self, key: str, default: str = "") -> str:
+        row = self.conn.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row is not None else default
+
+    def set_state(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT INTO state (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        self.conn.commit()
+
+    # --- job log: the last jobs the bot read, for /last and /why -----------
+    def log_job(self, job, score, status: str, note: str = "") -> None:
+        budget = f"{job.budget_type} {job.budget_min:g}"
+        if job.budget_max is not None and job.budget_max != job.budget_min:
+            budget += f"-{job.budget_max:g}"
+        breakdown = json.dumps(
+            {
+                "fit": score.fit,
+                "client": score.client,
+                "clarity": score.clarity,
+                "freshness": score.freshness,
+                "value": score.value,
+            },
+            sort_keys=True,
+        )
+        self.conn.execute(
+            """
+            INSERT INTO job_log
+                (job_id, at, title, url, line, budget, hires, minutes, score, status,
+                 note, breakdown)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(job_id) DO UPDATE SET
+                at=excluded.at, title=excluded.title, url=excluded.url, line=excluded.line,
+                budget=excluded.budget, hires=excluded.hires, minutes=excluded.minutes,
+                score=excluded.score, status=excluded.status, note=excluded.note,
+                breakdown=excluded.breakdown
+            """,
+            (
+                job.id,
+                time.time(),
+                job.title,
+                job.url,
+                job.line,
+                budget,
+                int(job.client_prior_hires),
+                int(job.posted_minutes_ago),
+                float(score.total),
+                status,
+                note,
+                breakdown,
+            ),
+        )
+        self.conn.commit()
+
+    def recent_jobs_log(self, limit: int = 10) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM job_log ORDER BY at DESC LIMIT ?", (limit,)
+        ).fetchall()
+
+    def find_job_log(self, reference: str) -> sqlite3.Row | None:
+        """Find one logged job by full id or the start of its id."""
+        ref = reference.strip()
+        if not ref:
+            return None
+        exact = self.conn.execute(
+            "SELECT * FROM job_log WHERE job_id = ?", (ref,)
+        ).fetchone()
+        if exact is not None:
+            return exact
+        escaped = ref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return self.conn.execute(
+            "SELECT * FROM job_log WHERE job_id LIKE ? ESCAPE '\\' ORDER BY at DESC LIMIT 1",
+            (escaped + "%",),
+        ).fetchone()
+
+    def outcomes_between(self, start: float, end: float | None = None) -> list[sqlite3.Row]:
+        if end is None:
+            return self.conn.execute(
+                "SELECT kind, result, COUNT(*) AS n FROM outcomes WHERE at >= ? "
+                "GROUP BY kind, result",
+                (start,),
+            ).fetchall()
+        return self.conn.execute(
+            "SELECT kind, result, COUNT(*) AS n FROM outcomes WHERE at >= ? AND at < ? "
+            "GROUP BY kind, result",
+            (start, end),
+        ).fetchall()
+
+    def jobs_logged_between(self, start: float, end: float | None = None) -> int:
+        if end is None:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM job_log WHERE at >= ?", (start,)
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM job_log WHERE at >= ? AND at < ?", (start, end)
+            ).fetchone()
+        return int(row["n"])
 
     # --- pending actions ---------------------------------------------------
     def create_pending(
@@ -303,3 +431,10 @@ class Database:
             (job_id, kind, result, detail, time.time()),
         )
         self.conn.commit()
+
+    def offer_count(self) -> int:
+        """How many proposals were queued for approval (one per APPROVED/send-ready job)."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM outcomes WHERE kind = 'draft' AND result = 'queued'"
+        ).fetchone()
+        return int(row["n"])

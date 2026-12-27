@@ -136,6 +136,8 @@ class FakeMcpServer:
         self.submitted_milestones: list[str] = []
         # Test hook: when set, confirming a milestone draft returns this instead.
         self.milestone_confirm_result: dict[str, Any] | None = None
+        # Client invitations returned by list_freelancer_proposals action=invitations.
+        self.invitations: list[dict[str, Any]] = []
 
     # --- lifecycle --------------------------------------------------------
     def __enter__(self) -> FakeMcpServer:
@@ -497,6 +499,8 @@ class FakeMcpServer:
             return {"preview": True, "preview_id": draft_id, "type": "milestone_submit"}
 
         if name == "list_freelancer_proposals":
+            if args.get("action") == "invitations":
+                return {"invitations": self.invitations}
             return {"invitations": []}
 
         if name == "get_freelancer_dashboard":

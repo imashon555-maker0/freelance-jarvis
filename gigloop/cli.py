@@ -11,6 +11,7 @@ from pathlib import Path
 from .approval import ApprovalGate
 from .config import Settings
 from .db import Database
+from .doctor import FAIL, format_doctor, run_doctor
 from .evals import run_all
 from .fixtures import DEFAULT_PROFILE
 from .jobsources import Fixtures
@@ -18,6 +19,7 @@ from .llm import FakeModel, build_model
 from .models import Job
 from .orchestrator import run_sweep
 from .proposal import lint
+from .reports import last_jobs_text, stats_text
 from .scoring import score_job
 
 
@@ -174,13 +176,22 @@ def cmd_serve(_args: argparse.Namespace) -> int:
     sender = None
     reply_sender = None
     chat_client = None
+    connects_reader = None
     if TokenStore(settings.upwork_token_path).load() is not None:
-        from .mcp.upwork import UpworkJobSource
+        from .mcp.upwork import UpworkJobSource, connects_balance
         from .submit import send_reply_action, submit_action
 
         client, _store = _upwork_client(settings)
-        source = UpworkJobSource(client, days_posted=1)
+        source = UpworkJobSource(
+            client,
+            days_posted=settings.upwork_days_posted,
+            verified_payment_only=settings.upwork_verified_payment_only,
+            keywords=settings.upwork_search_keywords,
+        )
         chat_client = client
+
+        def connects_reader():
+            return connects_balance(client.dashboard())
 
         def sender(action):  # deliberately replaces the None placeholder
             return submit_action(client=client, action=action, db=db)
@@ -239,6 +250,7 @@ def cmd_serve(_args: argparse.Namespace) -> int:
                 profile=DEFAULT_PROFILE,
                 settings=settings,
                 chat_id=chat_id_for_notify,
+                connect_balance=connects_reader() if connects_reader else None,
             )
             print(result.summary())
             return result.queued
@@ -264,6 +276,7 @@ def cmd_serve(_args: argparse.Namespace) -> int:
         finally:
             worker_db.close()
 
+    application.bot_data["profile"] = DEFAULT_PROFILE
     application.bot_data["sweep"] = sweep
     application.bot_data["send_proposal"] = sender
     if chat_client is not None:
@@ -284,6 +297,7 @@ def cmd_serve(_args: argparse.Namespace) -> int:
             interval_seconds=float(settings.poll_interval_seconds),
             messages=chat_client,
             deliveries=chat_client,
+            connects=connects_reader,
         )
     elif settings.poll_interval_seconds <= 0:
         print("POLL_INTERVAL_SECONDS=0: background polling is off; /sweep still works.")
@@ -417,15 +431,20 @@ def cmd_upwork_search(args: argparse.Namespace) -> int:
     from .mcp.upwork import job_from_upwork_record
 
     settings = Settings.from_env()
+    days = args.days or settings.upwork_days_posted
     client, _store = _upwork_client(settings)
     try:
-        records = client.recent_jobs(days_posted=args.days, limit=args.limit)
+        records = client.recent_jobs(
+            days_posted=days,
+            limit=args.limit,
+            verified_payment_only=settings.upwork_verified_payment_only,
+        )
     except Exception as exc:  # noqa: BLE001
         print(f"search failed: {exc}", file=sys.stderr)
         return 1
 
     jobs = [job_from_upwork_record(r) for r in records if not r.get("applied")]
-    print(f"{len(jobs)} job(s) from the last {args.days} day(s)\n")
+    print(f"{len(jobs)} job(s) from the last {days} day(s)\n")
     print(f"{'job id':20} {'score':>5} {'age':>6} {'hires':>5}  title")
     print("-" * 78)
     for job in jobs:
@@ -539,8 +558,20 @@ def cmd_upwork_sweep(args: argparse.Namespace) -> int:
     from .mcp.upwork import UpworkJobSource
 
     settings = Settings.from_env()
+    from .mcp.upwork import connects_balance
+
+    days = args.days or settings.upwork_days_posted
     client, _store = _upwork_client(settings)
-    source = UpworkJobSource(client, days_posted=args.days)
+    source = UpworkJobSource(
+        client,
+        days_posted=days,
+        verified_payment_only=settings.upwork_verified_payment_only,
+        keywords=settings.upwork_search_keywords,
+    )
+    try:
+        balance = connects_balance(client.dashboard())
+    except Exception:  # noqa: BLE001 - dashboard is a bonus on the card
+        balance = None
     db = _open_db(settings)
     gate = ApprovalGate(db, settings.approval_ttl_minutes)
     model = FakeModel() if args.offline else build_model(settings)
@@ -554,6 +585,7 @@ def cmd_upwork_sweep(args: argparse.Namespace) -> int:
             profile=DEFAULT_PROFILE,
             settings=settings,
             chat_id=args.chat_id,
+            connect_balance=balance,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"sweep failed: {exc}", file=sys.stderr)
@@ -571,6 +603,36 @@ def cmd_upwork_sweep(args: argparse.Namespace) -> int:
         print(action.render)
     print("\nNothing was submitted. Approval is required for every proposal.")
     return 0
+
+
+def cmd_forget(_args: argparse.Namespace) -> int:
+    settings = Settings.from_env()
+    db = _open_db(settings)
+    count = db.clear_seen_jobs()
+    print(f"forgot {count} seen job(s); the next sweep scores them again")
+    return 0
+
+
+def cmd_stats(_args: argparse.Namespace) -> int:
+    settings = Settings.from_env()
+    db = _open_db(settings)
+    print(stats_text(db))
+    return 0
+
+
+def cmd_last(args: argparse.Namespace) -> int:
+    settings = Settings.from_env()
+    db = _open_db(settings)
+    print(last_jobs_text(db, args.limit))
+    return 0
+
+
+def cmd_doctor(_args: argparse.Namespace) -> int:
+    settings = Settings.from_env()
+    db = _open_db(settings)
+    items = run_doctor(settings, db, DEFAULT_PROFILE)
+    print(format_doctor(items))
+    return 1 if any(item.level == FAIL for item in items) else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -592,6 +654,19 @@ def build_parser() -> argparse.ArgumentParser:
     expire = sub.add_parser("expire", help="expire stale pending approvals")
     expire.set_defaults(func=cmd_expire)
 
+    forget = sub.add_parser("forget", help="forget seen jobs so the next sweep scores them again")
+    forget.set_defaults(func=cmd_forget)
+
+    stats = sub.add_parser("stats", help="last 7 days: jobs, proposals, replies, payments")
+    stats.set_defaults(func=cmd_stats)
+
+    last = sub.add_parser("last", help="the last jobs the bot read, with score and reason")
+    last.add_argument("--limit", type=int, default=10)
+    last.set_defaults(func=cmd_last)
+
+    doctor = sub.add_parser("doctor", help="check Telegram, local model, Upwork sign-in, database")
+    doctor.set_defaults(func=cmd_doctor)
+
     serve = sub.add_parser("serve", help="run the Telegram bot")
     serve.set_defaults(func=cmd_serve)
 
@@ -603,9 +678,9 @@ def build_parser() -> argparse.ArgumentParser:
     work.add_argument("--title", default="", help="job title (default: first line of the brief)")
     work.add_argument(
         "--line",
-        choices=("web", "data"),
+        choices=("web", "data", "writing"),
         default="web",
-        help="work type: web page (default) or data cleanup",
+        help="work type: web page (default), data cleanup or writing",
     )
     work.add_argument("--input-file", default="", help="client's CSV, required for --line data")
     work.add_argument("--rounds", type=int, default=3, help="build/check rounds (default 3)")
@@ -634,7 +709,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dash.set_defaults(func=cmd_upwork_dashboard)
 
     p_search = up_sub.add_parser("search", help="date-filtered recent jobs, scored")
-    p_search.add_argument("--days", type=int, default=1)
+    p_search.add_argument("--days", type=int, default=None, help="days back (default from .env)")
     p_search.add_argument("--limit", type=int, default=10, help="job count, at most 10 (Upwork cap)")
     p_search.set_defaults(func=cmd_upwork_search)
 
@@ -643,7 +718,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_work.add_argument("contract_id")
     p_work.add_argument(
-        "--line", choices=("web", "data"), default="web", help="work type (default: web)"
+        "--line",
+        choices=("web", "data", "writing"),
+        default="web",
+        help="work type (default: web)",
     )
     p_work.add_argument("--input-file", default="", help="client's CSV, required for --line data")
     p_work.add_argument("--rounds", type=int, default=3, help="build/check rounds (default 3)")
@@ -664,7 +742,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sweep = up_sub.add_parser(
         "sweep", help="full sweep over live jobs; queues approvals, submits nothing"
     )
-    p_sweep.add_argument("--days", type=int, default=1)
+    p_sweep.add_argument("--days", type=int, default=None, help="days back (default from .env)")
     p_sweep.add_argument(
         "--offline", action="store_true", help="use the fake drafter instead of Ollama"
     )

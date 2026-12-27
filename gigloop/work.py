@@ -16,9 +16,9 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .gates import GateResult, check_data_cleanup, check_landing_page
+from .gates import GateResult, check_data_cleanup, check_landing_page, check_writing
 from .llm import ModelClient
-from .models import DATA, WEB, WorkBrief
+from .models import DATA, WEB, WRITING, WorkBrief
 
 MAX_ROUNDS = 3
 MAX_FILES = 20
@@ -33,6 +33,10 @@ NOT_CHECKED = {
     DATA: (
         "whether the output keeps every value the brief cares about",
         "whether the script gives the same file when run again (the script was not run)",
+    ),
+    WRITING: (
+        "whether the copy matches your voice",
+        "whether every fact matches the brief",
     ),
 }
 
@@ -128,6 +132,8 @@ def _check(line: str, root: Path) -> GateResult:
             root / "clean.py",
             required_columns=_input_header(root / "input.csv"),
         )
+    if line == WRITING:
+        return check_writing(root)
     return check_landing_page(root)
 
 
@@ -148,8 +154,8 @@ def run_work(
     )
     if brief.line not in NOT_CHECKED:
         result.refused = (
-            f"no runner for the {brief.line!r} service line yet; only web pages and "
-            "data cleanup are built"
+            f"no runner for the {brief.line!r} service line yet; only web pages, "
+            "data cleanup and writing are built"
         )
         return result
     if rounds < 1:

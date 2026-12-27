@@ -56,11 +56,20 @@ def main() -> int:
         data_input.write_text(
             "name,email\nA,a@x.com\nA,a@x.com\nB,b@x.com\n", encoding="utf-8"
         )
+        writing_brief = tmp / "writing_brief.txt"
+        writing_brief.write_text(
+            "Product descriptions for a bakery\nWrite three short descriptions in a warm "
+            "voice for our bread, cakes and coffee. Keep the facts from the brief.",
+            encoding="utf-8",
+        )
         commands = [
             ["upwork", "tools"],
             ["upwork", "dashboard"],
             ["upwork", "search", "--days", "1", "--limit", "5"],
             ["upwork", "sweep", "--days", "1", "--offline", "--chat-id", "1"],
+            ["last"],
+            ["stats"],
+            ["forget"],
             ["upwork", "chat", "--offline", "--chat-id", "1"],
             ["upwork", "work", "contract-1", "--offline", "--work-dir", str(tmp / "upwork-work")],
             [
@@ -81,6 +90,17 @@ def main() -> int:
                 "data",
                 "--input-file",
                 str(data_input),
+                "--offline",
+                "--work-dir",
+                str(tmp / "work"),
+            ],
+            [
+                "work",
+                "writing-contract",
+                "--brief-file",
+                str(writing_brief),
+                "--line",
+                "writing",
                 "--offline",
                 "--work-dir",
                 str(tmp / "work"),

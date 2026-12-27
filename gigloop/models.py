@@ -50,6 +50,8 @@ class Job:
     skills: tuple[str, ...] = ()
     url: str = ""
     screening_questions: tuple[str, ...] = ()
+    # True when the client invited this account to the job (a warm lead).
+    invited: bool = False
 
     @property
     def text(self) -> str:

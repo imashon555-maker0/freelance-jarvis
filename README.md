@@ -290,8 +290,58 @@ inside the 3–4 minute window where reply rate is +78%. Each tick runs on its o
 connection in a worker thread, so a slow model never freezes the buttons; a failed tick
 is reported once and the loop keeps polling.
 
-Telegram commands: `/start`, `/sweep`, `/chat`, `/work <contract_id>`, `/queue`,
-`/status` (pending approvals, deliveries and expiry), `/expire`.
+Telegram commands: `/start`, `/help`, `/sweep`, `/chat`, `/work <contract_id> [web|writing]`,
+`/queue`, `/status` (pending approvals, deliveries and expiry), `/expire`, `/last`,
+`/why <job_id>`, `/stats`, `/forget`, `/pause`, `/resume`, `/profile`, `/doctor`.
+
+## Job search breadth
+
+Upwork returns at most 10 jobs per call, so the bot widens the net with settings in
+`.env` (also fields on the setup page):
+
+| Key | Default | What it does |
+|---|---|---|
+| `UPWORK_DAYS_POSTED` | `1` | Days back for the 10 newest jobs. Bigger = more jobs. |
+| `UPWORK_VERIFIED_PAYMENT_ONLY` | `1` | `1` only jobs with verified payment. `0` gives more jobs, more risk. |
+| `UPWORK_SEARCH_KEYWORDS` | empty | Comma-separated extra keyword searches (for example `figma, csv, product description`). Each word adds up to 10 jobs from the same day window, so jobs outside the newest 10 are found. Keyword search has no date filter, so older rows are dropped by age. |
+| `REFINE_FIT` | `1` | Let the local model refine the keyword fit, only for jobs near the threshold. A model failure keeps the deterministic score. |
+| `CONNECTS_GUARD` | `5` | The Telegram header adds `Check your Connects before you approve.` when one sweep queues this many proposals. |
+
+- **Invitations.** Each sweep also reads client invitations (`list_freelancer_proposals
+action=invitations`). Invited jobs are marked `[INVITATION]` on the card and skip the
+score threshold (hard rejects still apply). They still need your tap like any proposal.
+- **Connects balance.** When the sweep can read the dashboard, the card shows the
+Connects balance so you decide with the cost in view.
+- **403 and other poll errors.** A 403 from Upwork is treated like an expired sign-in:
+the bot sends one message with the fix (`gigloop upwork login`) instead of repeating the
+error every 75 seconds, and pauses sweeps for 5 minutes. The same error is never sent
+twice in a row; when it clears you get one `Poll works again.` message.
+
+### Visibility and control commands
+
+- **`/last`** — the last 10 jobs the bot read, with score, status and the reason it was
+dropped (rejected, below threshold, blocked by lint, questions unanswered, queued).
+- **`/why <job_id>`** — the five score parts (fit, client, clarity, freshness, value),
+budget, client hires, age and the note for one job. A short id prefix is enough.
+- **`/stats`** — last 7 days: jobs read, proposals queued/sent/rejected, client messages,
+replies sent, payments released, and one line of advice (after 20 sent proposals it
+suggests a lower threshold if replies are few).
+- **`/forget`** — clears the seen-jobs list so the next sweep scores old jobs again with
+your current floors and threshold. Nothing else is deleted.
+- **`/pause` / `/resume`** — stop or restart background job sweeps. Stored in SQLite, so
+it survives a restart. Client chat and delivery checks keep running. `/sweep` still
+checks once while paused.
+- **`/profile`** — your name, headline, skills, wedges and sample links. Reminds you when
+no sample link is set.
+- **`/doctor`** — checks the bot token and user IDs, the local model, the Upwork sign-in,
+the database and sample links, in plain words. The same check runs in a terminal with
+`gigloop doctor`.
+- **Daily summary.** Once a day, when there was activity in the last 24 hours, the bot
+sends one plain message with jobs read, proposals queued/sent, client messages and
+payments.
+
+The terminal has `gigloop forget`, `gigloop stats`, `gigloop last` and `gigloop doctor`
+for the same views without Telegram.
 
 ## Client chat
 
@@ -353,8 +403,21 @@ checks reconcile row counts, columns, blank cells and duplicate rows, and confir
 script writes an output file. The generated script is **never executed** by the runner:
 the report says the script was not run, so a person can run it later if they want to.
 
-Writing is not wired yet. Delivery is step 3: see below. Use `--offline` to run the
-runner with the fake model, with no GPU and no network.
+Writing uses `--line writing` (or `/work <contract_id> writing` in Telegram). The model
+returns `copy.md`; the checks require the file, 40+ words, no lorem ipsum and no
+`[insert ...]`, `TODO` or `TBD` placeholders. Data cleanup needs the client's CSV from
+your PC, so it does not run from `/work`; use the terminal command shown above.
+
+- **More work types.** Unknown service lines are refused before anything is written, and
+the report says why. A passing build still needs your Deliver tap.
+- **Checks on the Deliver card.** The card shows `Checks: N of M passed` above the full
+check report, so you know what you are about to upload.
+- **After payment.** When the client releases payment, the bot also queues a short
+review-request card (once per milestone). If a submitted milestone stays unpaid for 3
+days, it queues a polite follow-up card (once). Both are ordinary reply cards: nothing
+is sent without your tap, and a missing chat room just logs a note.
+
+Use `--offline` to run the runner with the fake model, with no GPU and no network.
 
 ## Delivery (step 3)
 
@@ -445,10 +508,12 @@ ready.` and this list:
 ```
 /sweep — run a sweep now
 /chat — check client messages now
-/work <contract_id> — build the work for a contract
+/work <contract_id> [web|writing] — build the work for a contract
 /queue — list pending approvals
 /status — pending approvals, deliveries and expiry
 /expire — drop stale approvals
+... and more: send /help for the full list (/last, /why, /stats, /forget, /pause,
+/resume, /profile, /doctor).
 ```
 
 If the window says `refusing to start: TELEGRAM_ALLOWED_USER_IDS is empty, which
@@ -693,13 +758,35 @@ To verify the whole client without credentials:
 ./.venv/bin/python tests/e2e_fake_upwork.py
 ```
 
+## Update, doctor and start with Windows
+
+- **Update.** Download the new ZIP and copy its files over your gigloop folder. Your
+  `.env`, `data\`, `gigloop.db` and `.venv\` stay as they are. Then double-click
+  `update.bat`: it backs up `.env`, `gigloop.db` and `data\` into a `backup-...` folder,
+  reinstalls the package into `.venv`, runs the offline demo and prints `gigloop doctor`.
+- **Update from the terminal** (with `(.venv)` active): `.venv\Scripts\python.exe -m pip
+  install -e .` then `gigloop doctor`. Add `--quiet` to pip if you do not want the log.
+- **Start the bot.** Double-click `start_bot.bat` (same as `gigloop serve` in the black
+  window). It keeps running until you press Ctrl+C or close the window.
+- **Start with Windows.** Press `Win+R`, type `shell:startup`, press Enter. Right-click
+  `start_bot.bat` in your gigloop folder, choose **Copy**, then **Paste shortcut** into
+  the Startup folder. On the next sign-in the bot starts in its own window. Sign in to
+  Upwork once before that (`gigloop upwork login`), because the background loop needs
+  `data\upwork_tokens.json`.
+- **`gigloop doctor`** checks: bot token and user IDs, Ollama and the model, the Upwork
+  sign-in, the database and sample links. Each line starts with `OK`, `WARN` or `FAIL`.
+  It exits with code 1 only when an item is `FAIL`.
+
 ## Layout
 
 | Path | Role |
 |---|---|
-| `gigloop/config.py` | Settings from env; rate floor, TTL, quiet hours |
+| `gigloop/config.py` | Settings from env; rate floor, TTL, quiet hours, job search breadth |
 | `gigloop/models.py` | `Job`, `Profile`, `ScoreBreakdown`, `ProposalDraft`, `PendingAction` |
-| `gigloop/db.py` | SQLite: seen jobs, seen client messages, pending actions, outcomes |
+| `gigloop/db.py` | SQLite: seen jobs, job log, state, seen client messages, pending actions, outcomes |
+| `gigloop/reports.py` | Plain-text reports: `/last`, `/why`, `/stats`, `/profile`, daily summary |
+| `gigloop/doctor.py` | Plain-word health checks for `/doctor` and `gigloop doctor` |
+| `gigloop/followups.py` | Review-request and unpaid-milestone follow-up cards |
 | `gigloop/approval.py` | The gate: content hash, TTL, at-most-once |
 | `gigloop/scoring.py` | Rubric + hard rejects |
 | `gigloop/proposal.py` | Render + lint (the measured proposal rules) |
@@ -708,7 +795,7 @@ To verify the whole client without credentials:
 | `gigloop/jobsources.py` | Fixtures, and the Upwork MCP adapter seam |
 | `gigloop/orchestrator.py` | One sweep: fetch → score → draft → lint → queue |
 | `gigloop/chat.py` | Client chat: read unread messages → draft reply → queue for a tap |
-| `gigloop/work.py` | Job runner: build a page or CSV cleanup in its own folder → check → fix |
+| `gigloop/work.py` | Job runner: build a page, CSV cleanup or copy in its own folder → check → fix |
 | `gigloop/contract.py` | Brief from an Upwork contract and its chat, then run the job runner |
 | `gigloop/delivery.py` | Deliver card → upload link → Submit card → milestone preview + confirm → payment tracking |
 | `gigloop/evals.py` | Rubric evals for proposals and gates |
@@ -718,6 +805,8 @@ To verify the whole client without credentials:
 | `gigloop/mcp/upwork.py` | Upwork tools, record mapping, two-step proposals |
 | `gigloop/mcp/fake_server.py` | Fake server for tests: same protocol, no credentials |
 | `setup_app/` | Stdlib-only setup wizard (browser page + `--cli`) |
+| `start_bot.bat` | Windows launcher for `gigloop serve` |
+| `update.bat` | Windows helper after copying a new ZIP: backup, reinstall, demo, doctor |
 | `build_exe.py` | Builds the one-file installer with PyInstaller |
 | `tests/` | Offline tests; `tests/e2e_fake_upwork.py` runs the whole MCP client end to end |
 
@@ -745,7 +834,13 @@ MIT — see [LICENSE](LICENSE).
   own-message flag) are read tolerantly; if a live room parses wrong, send the shape and
   it can be fixed.
 - The job runner is tested with the fake model only. No real Ollama build has been made,
-  and it builds landing pages and CSV cleanups (not writing).
+  and it builds landing pages, CSV cleanups and writing (`copy.md`).
+- Invitations, the model-refined fit score, the Connects balance on cards, the review
+  request after payment and the 3-day follow-up are tested against the fake server and
+  fake model only. The live shapes for invitations and the dashboard may differ; the
+  parsing is tolerant, and a failed invitation or dashboard read never stops a sweep.
+- `start_bot.bat` and `update.bat` are plain batch files and were not run on Windows
+  from this build environment. Check their output the first time you double-click them.
 - Reading a contract and its chat through Upwork MCP is tested against the fake server
   only. The real contract fields (title, description, milestones) and the room lookup
   are parsed tolerantly; `/work` has not been run against a live contract yet.

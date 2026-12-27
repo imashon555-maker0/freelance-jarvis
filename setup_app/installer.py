@@ -90,6 +90,21 @@ ENV_KEYS = {
     "allowed_user_ids": "TELEGRAM_ALLOWED_USER_IDS",
     "model_main": "MODEL_MAIN",
     "ollama_base_url": "OLLAMA_BASE_URL",
+    "rate_floor_hourly": "RATE_FLOOR_HOURLY",
+    "rate_floor_fixed": "RATE_FLOOR_FIXED",
+    "score_threshold": "SCORE_THRESHOLD",
+    "upwork_days_posted": "UPWORK_DAYS_POSTED",
+    "upwork_verified_payment_only": "UPWORK_VERIFIED_PAYMENT_ONLY",
+    "upwork_search_keywords": "UPWORK_SEARCH_KEYWORDS",
+    "quiet_start": "QUIET_START",
+    "quiet_end": "QUIET_END",
+}
+
+NUMERIC_SETTINGS = {
+    "rate_floor_hourly",
+    "rate_floor_fixed",
+    "score_threshold",
+    "upwork_days_posted",
 }
 
 DEFAULTS = {
@@ -97,6 +112,14 @@ DEFAULTS = {
     "TELEGRAM_ALLOWED_USER_IDS": "",
     "MODEL_MAIN": "qwen3.5:9b",
     "OLLAMA_BASE_URL": "http://127.0.0.1:11434/v1",
+    "RATE_FLOOR_HOURLY": "30",
+    "RATE_FLOOR_FIXED": "150",
+    "SCORE_THRESHOLD": "4.0",
+    "UPWORK_DAYS_POSTED": "1",
+    "UPWORK_VERIFIED_PAYMENT_ONLY": "1",
+    "UPWORK_SEARCH_KEYWORDS": "",
+    "QUIET_START": "23:00",
+    "QUIET_END": "07:00",
 }
 
 DB_SNIPPET = (
@@ -143,7 +166,13 @@ class SetupSession:
                 key = ENV_KEYS.get(name)
                 if key is None:
                     raise SetupError(f"unknown setting {name!r}")
-                self._env[key] = str(raw).strip()
+                text = str(raw).strip()
+                if name in NUMERIC_SETTINGS and text:
+                    try:
+                        float(text)
+                    except ValueError as exc:
+                        raise SetupError(f"{key} must be a number, got {text!r}") from exc
+                self._env[key] = text
 
     def public_values(self) -> dict[str, object]:
         """What the browser may see. The token is reported as a boolean, never echoed."""
@@ -153,6 +182,14 @@ class SetupSession:
                 "allowed_user_ids": self._env["TELEGRAM_ALLOWED_USER_IDS"],
                 "model_main": self._env["MODEL_MAIN"],
                 "ollama_base_url": self._env["OLLAMA_BASE_URL"],
+                "rate_floor_hourly": self._env["RATE_FLOOR_HOURLY"],
+                "rate_floor_fixed": self._env["RATE_FLOOR_FIXED"],
+                "score_threshold": self._env["SCORE_THRESHOLD"],
+                "upwork_days_posted": self._env["UPWORK_DAYS_POSTED"],
+                "upwork_verified_payment_only": self._env["UPWORK_VERIFIED_PAYMENT_ONLY"],
+                "upwork_search_keywords": self._env["UPWORK_SEARCH_KEYWORDS"],
+                "quiet_start": self._env["QUIET_START"],
+                "quiet_end": self._env["QUIET_END"],
             }
 
     def save_env(self) -> Path:

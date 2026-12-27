@@ -174,6 +174,14 @@ def make_handler(
                                 "allowed_user_ids",
                                 "model_main",
                                 "ollama_base_url",
+                                "rate_floor_hourly",
+                                "rate_floor_fixed",
+                                "score_threshold",
+                                "upwork_days_posted",
+                                "upwork_verified_payment_only",
+                                "upwork_search_keywords",
+                                "quiet_start",
+                                "quiet_end",
                             )
                             if key in payload
                         }

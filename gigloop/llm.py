@@ -67,6 +67,26 @@ Rules, all mandatory:
 - If failed checks are listed, fix every one of them."""
 
 
+FIT_PROMPT = """You judge how well a freelancer's profile fits one job post.
+Return JSON only, with the key "fit": a number from 0 to 1.
+1.0 means the stated stack and scope match the profile skills directly.
+0.7 means the work is close to the profile skills with a small gap.
+0.3 means the work is only loosely related.
+0.0 means the work needs a skill the profile does not list.
+Judge only from the profile and the job text you are given. Do not invent skills."""
+
+
+WRITING_PROMPT = """You write short copy for a freelance client.
+Return JSON only, with the key "files": an object mapping relative file names to file text.
+Rules, all mandatory:
+- Include "copy.md" and nothing else.
+- Write the copy the brief asks for, in the voice the brief asks for.
+- Use only facts from the brief. Do not invent prices, dates, client names or claims.
+- No lorem ipsum, no [insert ...] placeholders, no TODO or TBD markers.
+- At least 60 words of finished copy.
+- If failed checks are listed, fix every one of them."""
+
+
 DELIVERY_NOTE_PROMPT = """You write a short note to a freelance client when you deliver finished work on Upwork.
 Rules, all mandatory:
 - 1 to 3 short sentences, in plain words. No greeting paragraph.
@@ -218,7 +238,13 @@ class OllamaClient:
             },
             indent=2,
         )
-        raw = self._chat(CLEANUP_PROMPT if brief.line == DATA else BUILD_PROMPT, user)
+        if brief.line == DATA:
+            prompt = CLEANUP_PROMPT
+        elif brief.line == WRITING:
+            prompt = WRITING_PROMPT
+        else:
+            prompt = BUILD_PROMPT
+        raw = self._chat(prompt, user)
         data = json.loads(raw)
         files = data.get("files")
         if not isinstance(files, dict):
@@ -237,6 +263,31 @@ class OllamaClient:
         raw = self._chat(DELIVERY_NOTE_PROMPT, user)
         data = json.loads(raw)
         return str(data.get("note", "")).strip()
+
+    def fit(self, job: Job, profile: Profile) -> float | None:
+        """Model-refined fit for jobs near the threshold. None when unreadable."""
+        user = json.dumps(
+            {
+                "job_title": job.title,
+                "job_brief": job.description[:2000],
+                "job_skills": list(job.skills),
+                "service_line": job.line,
+                "profile": {
+                    "headline": profile.headline,
+                    "skills": list(profile.skills),
+                    "wedge": profile.wedges.get(job.line, ""),
+                },
+            },
+            indent=2,
+        )
+        try:
+            data = json.loads(self._chat(FIT_PROMPT, user))
+            value = float(data.get("fit")) if isinstance(data, dict) else None
+        except Exception:  # a model failure never blocks the deterministic score
+            return None
+        if value is None:
+            return None
+        return max(0.0, min(1.0, value))
 
 
 def _default_steps(job: Job) -> tuple[str, ...]:
@@ -313,9 +364,14 @@ class FakeModel:
             f"{profile.name}"
         )
 
+    def fit(self, job: Job, profile: Profile) -> float | None:
+        return None  # deterministic offline model: keep the keyword fit
+
     def build(self, brief: WorkBrief, feedback: tuple[str, ...]) -> dict[str, str]:
         if brief.line == DATA:
             return _fake_cleanup(brief.input_csv)
+        if brief.line == WRITING:
+            return _fake_writing(brief)
         heading = html.escape(brief.title.strip() or "Your project")
         copy = (
             "You need a simple page that tells visitors what you offer and how to reach you. "
@@ -400,6 +456,18 @@ def clean(source="input.csv", target="clean.csv"):
 if __name__ == "__main__":
     clean()
 '''
+
+
+def _fake_writing(brief: WorkBrief) -> dict[str, str]:
+    """Deterministic copy from the brief: enough real words to pass the checks."""
+    title = " ".join(brief.title.split()) or "Copy for your project"
+    source = " ".join(brief.description.split())
+    filler = (
+        "This text keeps the facts from the brief and only changes the wording, "
+        "so the message stays clear and consistent for every reader."
+    )
+    body = f"# {title}\n\n{source}\n\n{filler}\n"
+    return {"copy.md": body}
 
 
 def _fake_cleanup(input_csv: str) -> dict[str, str]:

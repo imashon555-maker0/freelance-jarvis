@@ -132,6 +132,15 @@ class StreamableHttpTransport:
         if response.status_code == 202:
             return 202, None
 
+        if response.status_code == 403:
+            # Upwork answers 403 when the sign-in expired or lost its scope. Treat it
+            # like a 401 so the caller gets the re-login hint, not a raw status code.
+            raise AuthRequired(
+                "Upwork refused the request (HTTP 403). Your sign-in may have expired; "
+                "run `gigloop upwork login` in the black window. "
+                f"Server said: {response.text[:200]}"
+            )
+
         if response.status_code >= 400:
             raise McpError(
                 -32000,

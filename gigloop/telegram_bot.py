@@ -19,6 +19,7 @@ from .chat import MessageClient, run_chat
 from .config import Settings
 from .contract import CONTRACT_ID
 from .db import Database
+from .doctor import format_doctor, run_doctor
 from .delivery import (
     DeliveryClient,
     DeliveryReceipt,
@@ -32,7 +33,54 @@ from .jobsources import JobSource
 from .llm import ModelClient
 from .models import PendingAction, Profile
 from .orchestrator import run_sweep
+from .reports import daily_summary_text, last_jobs_text, profile_text, stats_text, why_text
 from .submit import Receipt, ReplyReceipt, SubmitError
+
+# A 403 or an expired OAuth token means the user must sign in again. The loop sends one
+# plain message for this, then pauses sweeps for a few minutes so the chat is not
+# flooded with the same failure every 75 seconds.
+AUTH_FLAG = "__auth__"
+AUTH_MESSAGE = (
+    "Upwork refused the sign-in (HTTP 403). In the black window run "
+    "`gigloop upwork login`, then send /sweep. Job checks will resume by themselves "
+    "after a few minutes, or at once after you restart the bot."
+)
+AUTH_RETRY_SECONDS = 300.0
+
+HELP_TEXT = (
+    "gigloop ready.\n"
+    "/sweep — run a sweep now\n"
+    "/chat — check client messages now\n"
+    "/work <contract_id> [web|writing] — build the work for a contract\n"
+    "/queue — list pending approvals\n"
+    "/status — pending approvals, deliveries and expiry\n"
+    "/expire — drop stale approvals\n"
+    "/last — the last jobs the bot read\n"
+    "/why <job_id> — score parts and reason for one job\n"
+    "/stats — last 7 days: jobs, proposals, replies, payments\n"
+    "/forget — score seen jobs again at the next sweep\n"
+    "/pause — stop job searches until /resume\n"
+    "/resume — start job searches again\n"
+    "/profile — your skills, wedges and sample links\n"
+    "/doctor — check Telegram, model, Upwork sign-in and database\n"
+    "/help — show this list"
+)
+
+
+def _is_auth_error(exc: BaseException) -> bool:
+    from .mcp.transport import AuthRequired
+
+    if isinstance(exc, AuthRequired):
+        return True
+    text = str(exc).lower()
+    return "http 403" in text or "requires authorisation" in text
+
+
+def _tag_error(prefix: str, exc: BaseException) -> str:
+    """Auth failures get one shared flag; every other error keeps its real text."""
+    if _is_auth_error(exc):
+        return AUTH_FLAG
+    return f"{prefix}{exc}"
 
 
 def handle_approval(
@@ -143,7 +191,11 @@ def handle_approval(
         if finalize_url or status == "action_required":
             db.update_payload(
                 action.id,
-                {"submit_state": "action_required", "finalize_url": finalize_url},
+                {
+                    "submit_state": "action_required",
+                    "finalize_url": finalize_url,
+                    "submitted_at": time.time(),
+                },
             )
             db.record(action.job_id, "delivery", "action_required", finalize_url)
             link = finalize_url or "open the contract on Upwork"
@@ -151,7 +203,9 @@ def handle_approval(
                 "Milestone sent for review, but one step finishes on Upwork's website: "
                 f"{link}"
             )
-        db.update_payload(action.id, {"submit_state": "submitted"})
+        db.update_payload(
+            action.id, {"submit_state": "submitted", "submitted_at": time.time()}
+        )
         db.record(action.job_id, "delivery", "submitted", receipt.draft_id)
         return "Milestone submitted for client review. Nothing else is sent."
 
@@ -189,18 +243,86 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
             return False
         return True
 
+    def _profile(context: ContextTypes.DEFAULT_TYPE) -> Profile:
+        profile = context.application.bot_data.get("profile")
+        if profile is not None:
+            return profile
+        from .fixtures import DEFAULT_PROFILE
+
+        return DEFAULT_PROFILE
+
     async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await guard(update):
             return
+        await update.effective_message.reply_text(HELP_TEXT)
+
+    async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await guard(update):
+            return
+        await update.effective_message.reply_text(HELP_TEXT)
+
+    async def pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await guard(update):
+            return
+        db.set_state("sweeps_paused", "1")
         await update.effective_message.reply_text(
-            "gigloop ready.\n"
-            "/sweep — run a sweep now\n"
-            "/chat — check client messages now\n"
-            "/work <contract_id> — build the work for a contract\n"
-            "/queue — list pending approvals\n"
-            "/status — pending approvals, deliveries and expiry\n"
-            "/expire — drop stale approvals"
+            "Job searches paused. No sweep will run until you send /resume. "
+            "Client chat and delivery checks still run. /sweep still checks once."
         )
+
+    async def resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await guard(update):
+            return
+        db.set_state("sweeps_paused", "0")
+        await update.effective_message.reply_text("Job searches on again.")
+
+    async def forget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await guard(update):
+            return
+        count = db.clear_seen_jobs()
+        await update.effective_message.reply_text(
+            f"Forgot {count} seen job(s). The next sweep will score them again with your "
+            "current floors and threshold."
+        )
+
+    async def last(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await guard(update):
+            return
+        await update.effective_message.reply_text(last_jobs_text(db))
+
+    async def why(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await guard(update):
+            return
+        args = context.args or []
+        if not args:
+            await update.effective_message.reply_text("Usage: /why <job_id>  (send /last to see ids)")
+            return
+        await update.effective_message.reply_text(why_text(db, str(args[0])))
+
+    async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await guard(update):
+            return
+        await update.effective_message.reply_text(stats_text(db))
+
+    async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await guard(update):
+            return
+        await update.effective_message.reply_text(profile_text(_profile(context)))
+
+    async def doctor(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await guard(update):
+            return
+        profile_obj = _profile(context)
+
+        def _collect():
+            worker = Database(settings.db_path)
+            try:
+                return run_doctor(settings, worker, profile_obj)
+            finally:
+                worker.close()
+
+        items = await asyncio.to_thread(_collect)
+        await update.effective_message.reply_text(format_doctor(items))
 
     async def sweep(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await guard(update):
@@ -220,7 +342,7 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
             await update.effective_message.reply_text("Nothing cleared the bar this sweep.")
             return
         mark_shown(db, queued)
-        await announce(context.bot, chat_id, queued)
+        await announce(context.bot, chat_id, queued, guard=settings.connects_guard)
 
     async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await guard(update):
@@ -240,7 +362,7 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
             await update.effective_message.reply_text("No new client messages.")
             return
         mark_shown(db, queued)
-        await announce(context.bot, chat_id, queued)
+        await announce(context.bot, chat_id, queued, guard=settings.connects_guard)
 
     async def work(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await guard(update):
@@ -253,7 +375,9 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
             return
         args = context.args or []
         if not args:
-            await update.effective_message.reply_text("Usage: /work <contract_id> [web]")
+            await update.effective_message.reply_text(
+                "Usage: /work <contract_id> [web|writing]"
+            )
             return
         contract_id = str(args[0]).strip()
         line = str(args[1]).strip().lower() if len(args) > 1 else "web"
@@ -262,10 +386,17 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
                 "Contract id may contain only letters, digits, dot, dash and underscore."
             )
             return
-        if line != "web":
+        if line == "data":
             await update.effective_message.reply_text(
-                "Only web pages run from /work for now. Data cleanup needs the CSV file: "
-                f"gigloop upwork work {contract_id} --line data --input-file client.csv"
+                "Data cleanup needs the CSV file from your PC, so it does not run from "
+                "/work. In the black window run: "
+                f"gigloop upwork work {contract_id} --line data --input-file client.csv. "
+                "Then send /work " + contract_id + " only if the brief alone is enough."
+            )
+            return
+        if line not in {"web", "writing"}:
+            await update.effective_message.reply_text(
+                "Unknown work type. Use /work <contract_id> [web|writing]."
             )
             return
         await update.effective_message.reply_text(
@@ -285,7 +416,7 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
         await update.effective_message.reply_text(report)
         if delivery is not None:
             mark_shown(db, [delivery])
-            await announce(context.bot, chat_id, [delivery])
+            await announce(context.bot, chat_id, [delivery], guard=settings.connects_guard)
         elif result.passed and note:
             await update.effective_message.reply_text(note)
 
@@ -387,12 +518,21 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
         .build()
     )
     application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("help", help_cmd))
     application.add_handler(CommandHandler("sweep", sweep))
     application.add_handler(CommandHandler("chat", chat))
     application.add_handler(CommandHandler("work", work))
     application.add_handler(CommandHandler("queue", queue))
     application.add_handler(CommandHandler("status", status))
     application.add_handler(CommandHandler("expire", expire))
+    application.add_handler(CommandHandler("last", last))
+    application.add_handler(CommandHandler("why", why))
+    application.add_handler(CommandHandler("stats", stats))
+    application.add_handler(CommandHandler("forget", forget))
+    application.add_handler(CommandHandler("pause", pause))
+    application.add_handler(CommandHandler("resume", resume))
+    application.add_handler(CommandHandler("profile", profile))
+    application.add_handler(CommandHandler("doctor", doctor))
     application.add_handler(CallbackQueryHandler(on_callback))
     return application
 
@@ -411,6 +551,8 @@ class PollConfig:
     messages: MessageClient | None = None
     # Set when signed in to Upwork: each tick also checks waiting uploads.
     deliveries: DeliveryClient | None = None
+    # Optional: reads the Connects balance from the Upwork dashboard (best effort).
+    connects: object | None = None
 
 
 def _screening_block(payload: dict[str, object]) -> str:
@@ -436,6 +578,10 @@ def _reply_announce_text(action: PendingAction) -> str:
     """What the human sees for a client message: the message and the drafted reply."""
     payload = action.payload
     title = str(payload.get("room_title") or action.job_id)
+    purpose = str(payload.get("purpose") or "")
+    if purpose:
+        label = "Review request" if purpose == "review" else "Follow-up"
+        return f"{label} · {title}\n\nYour reply:\n{action.render}"
     sender = str(payload.get("sender") or "")
     message = str(payload.get("client_message") or "")
     if len(message) > CLIENT_MESSAGE_LIMIT:
@@ -455,6 +601,10 @@ def _delivery_announce_text(action: PendingAction) -> str:
     files = payload.get("files")
     if isinstance(files, list) and files:
         lines.append("Files: " + ", ".join(str(item) for item in files))
+    passed = payload.get("checks_passed")
+    total = payload.get("checks_total")
+    if isinstance(passed, int) and isinstance(total, int):
+        lines.append(f"Checks: {passed} of {total} passed")
     workspace = payload.get("workspace")
     if workspace:
         lines.append(f"Folder: {workspace}")
@@ -520,13 +670,20 @@ def _announce_body(action: PendingAction) -> str:
     header = f"{title}\n{url}".strip()
     if score is not None:
         header = f"[score {score}] {header}"
+    if action.payload.get("invited"):
+        header = f"[INVITATION] {header}"
     bid = action.payload.get("charged_amount")
     if isinstance(bid, (int, float)) and not isinstance(bid, bool):
         budget = action.payload.get("budget")
         money = f"Bid: ${float(bid):g}"
         if budget:
             money += f" (budget: {budget})"
+        if action.payload.get("invited"):
+            money += "\nThis client invited you."
         header = f"{header}\n{money}"
+    balance = action.payload.get("connects_balance")
+    if isinstance(balance, (int, float)) and not isinstance(balance, bool):
+        header = f"{header}\nConnects balance: {float(balance):g}"
     screening = _screening_block(action.payload)
     body = f"{screening}\n\n{action.render}" if screening else action.render
     return f"{header}\n\n{body}"
@@ -543,14 +700,19 @@ def mark_shown(db: Database, queued: list[PendingAction | Notice]) -> None:
             db.set_shown_hash(action.id, content_hash(action.payload, announce_text(action)))
 
 
-async def announce(bot, chat_id: int, queued: list[PendingAction | Notice]) -> None:
+async def announce(
+    bot, chat_id: int, queued: list[PendingAction | Notice], *, guard: int = 5
+) -> None:
     """Deliver each queued draft with its own buttons, then any plain notices."""
     if not queued:
         return
     actions = [item for item in queued if isinstance(item, PendingAction)]
     notices = [item for item in queued if isinstance(item, Notice)]
     if actions:
-        await bot.send_message(chat_id=chat_id, text=f"Queued {len(actions)} for approval.")
+        header = f"Queued {len(actions)} for approval."
+        if guard > 0 and len(actions) >= guard:
+            header += " Check your Connects before you approve."
+        await bot.send_message(chat_id=chat_id, text=header)
     for action in actions:
         await bot.send_message(
             chat_id=chat_id,
@@ -559,6 +721,19 @@ async def announce(bot, chat_id: int, queued: list[PendingAction | Notice]) -> N
         )
     for notice in notices:
         await bot.send_message(chat_id=notice.chat_id or chat_id, text=notice.text)
+
+
+def _connects_balance(config: PollConfig) -> float | None:
+    reader = config.connects
+    if reader is None:
+        return None
+    try:
+        value = reader()  # type: ignore[operator]
+    except Exception:  # noqa: BLE001 - a dashboard failure never blocks a sweep
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
 
 
 def _tick(
@@ -576,7 +751,8 @@ def _tick(
         gate = ApprovalGate(db, ttl_minutes=settings.approval_ttl_minutes)
         queued: list[PendingAction | Notice] = []
         errors: list[str] = []
-        if sweep:
+        paused = db.get_state("sweeps_paused") == "1"
+        if sweep and not paused:
             try:
                 result = run_sweep(
                     source=config.source,
@@ -586,10 +762,20 @@ def _tick(
                     profile=config.profile,
                     settings=settings,
                     chat_id=config.chat_id,
+                    connect_balance=_connects_balance(config),
                 )
                 queued.extend(result.queued)
             except Exception as exc:  # noqa: BLE001 - keep the other stages running
-                errors.append(str(exc))
+                errors.append(_tag_error("", exc))
+        if sweep and config.chat_id:
+            today = datetime.now().date().isoformat()
+            since = datetime.now().timestamp() - 86400
+            has_activity = bool(db.jobs_logged_between(since) or db.outcomes_between(since))
+            if has_activity and db.get_state("last_summary_day") != today:
+                db.set_state("last_summary_day", today)
+                queued.append(
+                    Notice(chat_id=config.chat_id, text=daily_summary_text(db))
+                )
         if config.messages is not None:
             try:
                 chat_result = run_chat(
@@ -603,7 +789,7 @@ def _tick(
                 )
                 queued.extend(chat_result.queued)
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"chat: {exc}")
+                errors.append(_tag_error("chat: ", exc))
         if config.deliveries is not None:
             try:
                 queued.extend(
@@ -616,13 +802,18 @@ def _tick(
                     )
                 )
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"delivery: {exc}")
+                errors.append(_tag_error("delivery: ", exc))
             try:
                 queued.extend(
-                    poll_status(client=config.deliveries, db=db, chat_id=config.chat_id)
+                    poll_status(
+                        client=config.deliveries,
+                        db=db,
+                        chat_id=config.chat_id,
+                        gate=gate,
+                    )
                 )
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"status: {exc}")
+                errors.append(_tag_error("status: ", exc))
         mark_shown(db, queued)
         return queued, errors
     finally:
@@ -635,26 +826,46 @@ async def poll_loop(bot, config: PollConfig, settings: Settings) -> None:
     Deliberately unkillable: a failed tick, or a Telegram send that fails, is reported
     once and the loop carries on, so a cold model or a flaky connection cannot silently
     end the feed. Quiet hours pause job sweeps, not client chat or delivery checks: a
-    client message or an upload still reaches you at night.
+    client message or an upload still reaches you at night. The same error is not
+    repeated every tick; a sign-in failure pauses sweeps for a few minutes so the chat
+    is not flooded, and the bot tells you the one command that fixes it.
     """
+    last_errors: set[str] = set()
+    auth_pause_until = 0.0
     while True:
         awake = not settings.in_quiet_hours(datetime.now().time())
         if awake or config.messages is not None or config.deliveries is not None:
+            do_sweep = awake and time.time() >= auth_pause_until
             queued: list[PendingAction | Notice] = []
             errors: list[str] = []
             try:
                 queued, errors = await asyncio.to_thread(
-                    _tick, config, settings, sweep=awake
+                    _tick, config, settings, sweep=do_sweep
                 )
             except Exception as exc:  # noqa: BLE001 - a tick must never end the loop
                 errors = [str(exc)]
             if queued:
                 try:
-                    await announce(bot, config.chat_id, queued)
+                    await announce(
+                        bot, config.chat_id, queued, guard=settings.connects_guard
+                    )
                 except Exception as exc:  # noqa: BLE001 - a send failure must not end the loop
                     errors.append(f"could not send the cards: {exc}")
-            for error in errors:
-                await _safe_send(bot, config.chat_id, f"Poll failed: {error}")
+            auth_failed = AUTH_FLAG in errors
+            shown = [error for error in errors if error != AUTH_FLAG]
+            if auth_failed:
+                auth_pause_until = time.time() + AUTH_RETRY_SECONDS
+                shown.append(AUTH_MESSAGE)
+            for error in shown:
+                if error in last_errors:
+                    continue
+                if error == AUTH_MESSAGE:
+                    await _safe_send(bot, config.chat_id, AUTH_MESSAGE)
+                else:
+                    await _safe_send(bot, config.chat_id, f"Poll failed: {error}")
+            if last_errors and not shown:
+                await _safe_send(bot, config.chat_id, "Poll works again.")
+            last_errors = set(shown)
         await asyncio.sleep(config.interval_seconds)
 
 

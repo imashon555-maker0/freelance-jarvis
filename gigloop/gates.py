@@ -96,6 +96,26 @@ def check_landing_page(root: Path, *, viewport_required: bool = True) -> GateRes
     return GateResult(tuple(checks))
 
 
+def check_writing(root: Path, *, min_words: int = 40) -> GateResult:
+    """Static checks on a writing deliverable: one markdown file of real copy."""
+    copy = root / "copy.md"
+    if not copy.exists():
+        return GateResult((Check("copy.md exists", False, f"missing at {copy}"),))
+    text = copy.read_text(encoding="utf-8", errors="replace")
+    lowered = text.lower()
+    checks: list[Check] = [
+        Check("copy.md exists", True),
+        Check("no lorem ipsum", "lorem ipsum" not in lowered, "placeholder copy found"),
+        Check("has real copy", len(text.split()) >= min_words, f"only {len(text.split())} words"),
+        Check(
+            "no placeholders left",
+            not any(token in lowered for token in ("[insert", "[your", "tbd", "todo:")),
+            "placeholder text found",
+        ),
+    ]
+    return GateResult(tuple(checks))
+
+
 def check_build_log(log: str) -> GateResult:
     lowered = log.lower()
     bad = any(token in lowered for token in ("error", "failed", "cannot find module"))

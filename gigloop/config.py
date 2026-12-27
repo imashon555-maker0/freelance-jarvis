@@ -34,6 +34,29 @@ def _int(name: str, default: int) -> int:
     return int(_float(name, float(default)))
 
 
+def _bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be 1 or 0, got {raw!r}")
+
+
+def _keywords(name: str) -> tuple[str, ...]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return ()
+    words: list[str] = []
+    for part in raw.replace(";", ",").split(","):
+        part = part.strip()
+        if part and part not in words:
+            words.append(part)
+    return tuple(words)
+
+
 def _parse_time(raw: str) -> time:
     hour, _, minute = raw.strip().partition(":")
     return time(int(hour), int(minute or 0))
@@ -83,6 +106,15 @@ class Settings:
     upwork_token_path: Path = Path("data/upwork_tokens.json")
     # Optional: the account (org_uid) to read messages for, when the login has several.
     upwork_org_uid: str | None = None
+    # Job search breadth. Upwork returns at most 10 jobs per call, so more days and more
+    # keyword searches are what widen the net.
+    upwork_days_posted: int = 1
+    upwork_verified_payment_only: bool = True
+    upwork_search_keywords: tuple[str, ...] = ()
+    # Let the local model refine the fit score for jobs near the threshold.
+    refine_fit: bool = True
+    # Warn on the Telegram card header when one sweep queues this many proposals.
+    connects_guard: int = 5
 
     quiet_start: time = time(23, 0)
     quiet_end: time = time(7, 0)
@@ -108,6 +140,11 @@ class Settings:
             upwork_mcp_url=_str("UPWORK_MCP_URL", "https://mcp.upwork.com/mcp"),
             upwork_token_path=Path(_str("UPWORK_TOKEN_PATH", "data/upwork_tokens.json")),
             upwork_org_uid=os.environ.get("UPWORK_ORG_UID", "").strip() or None,
+            upwork_days_posted=max(1, _int("UPWORK_DAYS_POSTED", 1)),
+            upwork_verified_payment_only=_bool("UPWORK_VERIFIED_PAYMENT_ONLY", True),
+            upwork_search_keywords=_keywords("UPWORK_SEARCH_KEYWORDS"),
+            refine_fit=_bool("REFINE_FIT", True),
+            connects_guard=max(1, _int("CONNECTS_GUARD", 5)),
             quiet_start=_time("QUIET_START", time(23, 0)),
             quiet_end=_time("QUIET_END", time(7, 0)),
             poll_interval_seconds=_int("POLL_INTERVAL_SECONDS", 75),

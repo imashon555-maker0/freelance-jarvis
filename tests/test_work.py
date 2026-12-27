@@ -125,11 +125,20 @@ def test_a_model_that_returns_no_files_is_refused(tmp_path: Path) -> None:
     assert result.refused == "model returned no files"
 
 
-def test_only_web_and_data_are_built_for_now(tmp_path: Path) -> None:
+def test_writing_is_built_and_checked(tmp_path: Path) -> None:
     result = run_work(_brief(line="writing"), model=FakeModel(), workspace=tmp_path / "job")
 
+    assert result.passed, result.report()
+    assert result.files == ("copy.md",)
+    assert "PASS  copy.md exists" in result.report()
+    assert "whether the copy matches your voice" in result.report()
+
+
+def test_unknown_service_line_is_refused(tmp_path: Path) -> None:
+    result = run_work(_brief(line="video"), model=FakeModel(), workspace=tmp_path / "job")
+
     assert not result.passed
-    assert result.refused is not None and "only web pages and data cleanup" in result.refused
+    assert result.refused is not None and "no runner for the 'video' service line" in result.refused
     assert not (tmp_path / "job").exists()
 
 
