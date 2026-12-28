@@ -1,0 +1,46 @@
+name: Release
+
+# Push a tag like v0.2.0 to publish a GitHub Release with the Windows installer,
+# the source ZIP and RELEASE_NOTES.md. PyInstaller cannot cross-compile, so the
+# installer is built on a real Windows runner here.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test tools and PyInstaller
+        run: |
+          python -m pip install -e ".[dev]"
+          python -m pip install pyinstaller
+
+      - name: Run the offline tests
+        run: python -m pytest -q
+
+      - name: Build GigloopSetup.exe
+        run: python build_exe.py
+
+      - name: Make the source ZIP
+        shell: pwsh
+        run: |
+          git archive --format=zip --prefix=freelance-jarvis/ -o dist/freelance-jarvis-source.zip HEAD
+
+      - name: Create the GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release create $tag dist/GigloopSetup.exe dist/freelance-jarvis-source.zip --title "WorkJarvis $tag" --notes-file RELEASE_NOTES.md

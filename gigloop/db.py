@@ -105,9 +105,18 @@ class Database:
         self.path = Path(path)
         if str(self.path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.path))
+        self.conn = sqlite3.connect(str(self.path), timeout=30.0)
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
+        # The WorkJarvis window polls this file while a sweep writes, so every
+        # connection waits for the lock instead of failing at once.
+        self.conn.execute("PRAGMA busy_timeout=30000")
+        try:
+            current = self.conn.execute("PRAGMA journal_mode").fetchone()
+            if current is None or str(current[0]).lower() != "wal":
+                self.conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            # Another connection holds the file for a moment; WAL stays as it was set.
+            pass
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
         self.conn.commit()
@@ -305,6 +314,24 @@ class Database:
             return None
         return _action_from_row(row)
 
+    def pending_actions(self, limit: int = 20) -> list[PendingAction]:
+        """Every waiting action, newest first (the WorkJarvis approval queue)."""
+        rows = self.conn.execute(
+            "SELECT * FROM pending_actions WHERE status = 'pending' "
+            "ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [_action_from_row(row) for row in rows]
+
+    def delivery_actions(self, limit: int = 40) -> list[PendingAction]:
+        """Delivery cards in every state, newest first (the WorkJarvis works list)."""
+        rows = self.conn.execute(
+            "SELECT * FROM pending_actions WHERE kind IN ('delivery', 'delivery_submit') "
+            "ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [_action_from_row(row) for row in rows]
+
     def actions_with_status(self, kind: str, status: str) -> list[PendingAction]:
         """All actions of one kind in one state, oldest first (delivery upload polling)."""
         rows = self.conn.execute(
@@ -431,6 +458,11 @@ class Database:
             (job_id, kind, result, detail, time.time()),
         )
         self.conn.commit()
+
+    def recent_outcomes(self, limit: int = 30) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM outcomes ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
 
     def offer_count(self) -> int:
         """How many proposals were queued for approval (one per APPROVED/send-ready job)."""

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gigloop"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local-first agent that finds, scores and drafts freelance work, with a human approval gate."
 requires-python = ">=3.12"
 license = { text = "MIT" }
@@ -17,16 +17,21 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.5"]
+# The native desktop window for WorkJarvis. Without it, `python -m workjarvis` opens
+# the same page in the default browser.
+app = ["pywebview>=5"]
 
 [project.scripts]
 gigloop = "gigloop.cli:main"
 gigloop-setup = "setup_app.__main__:main"
+workjarvis = "workjarvis.__main__:main"
 
 [tool.setuptools.packages.find]
-include = ["gigloop*", "setup_app*"]
+include = ["gigloop*", "setup_app*", "workjarvis*"]
 
 [tool.setuptools.package-data]
 setup_app = ["static/*"]
+workjarvis = ["static/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

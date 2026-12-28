@@ -396,7 +396,7 @@ class SetupSession:
             if self._run([*base, "-m", "venv", str(venv_dir)]) != 0:
                 return FAIL, "could not create .venv; the log above has pip's reason."
 
-        install = [str(python), "-m", "pip", "install", "-e", ".[dev]"]
+        install = [str(python), "-m", "pip", "install", "-e", ".[dev,app]"]
         code = self._run(install)
         if code != 0:
             self._write_log("pip failed; repairing it with ensurepip and retrying", "warn")
@@ -404,7 +404,11 @@ class SetupSession:
             code = self._run(install)
         if code != 0:
             return FAIL, "pip install failed. The log above ends with the real error."
-        return OK, f"installed into {venv_dir.name} (this project, editable) and the dev tools"
+        return (
+            OK,
+            f"installed into {venv_dir.name} (this project, editable), the dev tools and "
+            "the WorkJarvis window library",
+        )
 
     def _do_env(self) -> tuple[str, str]:
         try:

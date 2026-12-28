@@ -20,7 +20,7 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 echo Installing the new version into .venv ...
-".venv\Scripts\python.exe" -m pip install -e . --quiet --disable-pip-version-check
+".venv\Scripts\python.exe" -m pip install -e ".[dev,app]" --quiet --disable-pip-version-check
 if errorlevel 1 (
   echo pip install failed. Read the lines above.
   pause
@@ -40,5 +40,5 @@ echo.
 echo Running doctor ...
 ".venv\Scripts\python.exe" -m gigloop.cli doctor
 echo.
-echo Update done. Start the bot with start_bot.bat
+echo Update done. Start the app with workjarvis.bat, or the bot with start_bot.bat
 pause

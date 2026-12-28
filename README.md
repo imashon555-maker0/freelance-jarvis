@@ -758,16 +758,63 @@ To verify the whole client without credentials:
 ./.venv/bin/python tests/e2e_fake_upwork.py
 ```
 
+## WorkJarvis (desktop window)
+
+WorkJarvis is a window for gigloop. It puts buttons in front of the commands. Telegram
+and the commands still work, and you can approve a card in either place.
+
+**Open it.** Double-click `workjarvis.bat`. The first run installs the window library
+(`pywebview`, free) into `.venv` if it is missing. If the window cannot open, the same
+page opens in your browser. Closing the window stops the app **and the bot it started**.
+
+**Buttons in the top row:**
+
+| Button | What it does |
+|---|---|
+| `▶ Start bot` / `■ Stop bot` | Starts or stops the Telegram bot inside the app. |
+| `⏸ Pause searches` / `▶ Resume searches` | Same as `/pause` and `/resume` in Telegram. |
+| `⟳ New sweep` | Same as `/sweep`: reads jobs and queues proposal cards. |
+| `✉ Check chat` | Same as `/chat`: reads client messages and queues reply cards. |
+| `✚ Doctor` | Same as `/doctor`: checks Telegram, the model, Upwork, the database. |
+| `✕ Expire stale` | Drops cards whose time ran out. |
+| `⌫ Forget seen jobs` | Same as `/forget`: the next sweep scores those jobs again. |
+
+**Approval queue.** Shows every card that waits for your tap: proposals, client
+replies, review requests, follow-ups, Deliver cards and Submit cards. Each card has
+**Approve** and **Reject**. Approve uses the same gate as Telegram: the card is bound
+to the text on the screen, it can be sent only once, and it expires. Nothing is sent
+without your tap.
+
+**Works.** One line per contract: needs a tap, waiting for files on Upwork, submitted,
+waiting for payment, paid, or built with no delivery card yet. The form under the list
+starts a new build for a contract (web page or writing). Data cleanup needs the
+client's CSV file from your PC, so use the black window for that.
+
+**Recent jobs** and **Last 7 days.** The last jobs with score and reason, the week
+numbers, the advice line and the Doctor result. The Activity box shows what the app
+did, with times.
+
+**Safety.** The page is served only on `127.0.0.1`. The server checks a per-run token
+in every API call, checks the `Host` header and refuses cross-origin POSTs, the same
+rules as the setup page. No new account, no cloud service, no cost.
+
 ## Update, doctor and start with Windows
 
-- **Update.** Download the new ZIP and copy its files over your gigloop folder. Your
-  `.env`, `data\`, `gigloop.db` and `.venv\` stay as they are. Then double-click
-  `update.bat`: it backs up `.env`, `gigloop.db` and `data\` into a `backup-...` folder,
-  reinstalls the package into `.venv`, runs the offline demo and prints `gigloop doctor`.
+- **Update.** Download the new ZIP (or `freelance-jarvis-source.zip` from the release)
+  and copy its files over your gigloop folder. Your `.env`, `data\`, `gigloop.db` and
+  `.venv\` stay as they are. Then double-click `update.bat`: it backs up `.env`,
+  `gigloop.db` and `data\` into a `backup-...` folder, reinstalls the package into
+  `.venv` with the dev tools and the window library, runs the offline demo and prints
+  `gigloop doctor`.
 - **Update from the terminal** (with `(.venv)` active): `.venv\Scripts\python.exe -m pip
-  install -e .` then `gigloop doctor`. Add `--quiet` to pip if you do not want the log.
+  install -e ".[dev,app]"` then `gigloop doctor`. Add `--quiet` to pip if you do not
+  want the log.
+- **Start the app.** Double-click `workjarvis.bat`. The app can start the bot with its
+  own button.
 - **Start the bot.** Double-click `start_bot.bat` (same as `gigloop serve` in the black
-  window). It keeps running until you press Ctrl+C or close the window.
+  window). It keeps running until you press Ctrl+C or close the window. Do not start
+  the bot twice (once in WorkJarvis and once in `start_bot.bat`): Telegram allows one
+  poller at a time.
 - **Start with Windows.** Press `Win+R`, type `shell:startup`, press Enter. Right-click
   `start_bot.bat` in your gigloop folder, choose **Copy**, then **Paste shortcut** into
   the Startup folder. On the next sign-in the bot starts in its own window. Sign in to
@@ -804,9 +851,13 @@ To verify the whole client without credentials:
 | `gigloop/mcp/oauth.py` | Discovery, DCR, PKCE, loopback callback, refresh |
 | `gigloop/mcp/upwork.py` | Upwork tools, record mapping, two-step proposals |
 | `gigloop/mcp/fake_server.py` | Fake server for tests: same protocol, no credentials |
+| `gigloop/runtime.py` | Shared wiring for the Telegram bot and WorkJarvis: parts, sweeps, chat, work, app |
 | `setup_app/` | Stdlib-only setup wizard (browser page + `--cli`) |
+| `workjarvis/` | Desktop window: local server, controller, futuristic page (stdlib + pywebview) |
+| `workjarvis.bat` | Windows launcher for the WorkJarvis window |
 | `start_bot.bat` | Windows launcher for `gigloop serve` |
 | `update.bat` | Windows helper after copying a new ZIP: backup, reinstall, demo, doctor |
+| `RELEASE_NOTES.md` | Notes for the GitHub Release created by `.github/workflows/release.yml` |
 | `build_exe.py` | Builds the one-file installer with PyInstaller |
 | `tests/` | Offline tests; `tests/e2e_fake_upwork.py` runs the whole MCP client end to end |
 
@@ -839,8 +890,13 @@ MIT — see [LICENSE](LICENSE).
   request after payment and the 3-day follow-up are tested against the fake server and
   fake model only. The live shapes for invitations and the dashboard may differ; the
   parsing is tolerant, and a failed invitation or dashboard read never stops a sweep.
-- `start_bot.bat` and `update.bat` are plain batch files and were not run on Windows
-  from this build environment. Check their output the first time you double-click them.
+- `start_bot.bat`, `update.bat` and `workjarvis.bat` are plain batch files and were not
+  run on Windows from this build environment. Check their output the first time you
+  double-click them.
+- WorkJarvis was tested from the cloud build machine as a local server and page only.
+  The native window (`pywebview`) and the first-run pip install of that library have
+  not been run on Windows yet. The buttons call the same gate and runners as Telegram;
+  approvals, pause/resume, sweep, doctor and the queue were tested here.
 - Reading a contract and its chat through Upwork MCP is tested against the fake server
   only. The real contract fields (title, description, milestones) and the room lookup
   are parsed tolerantly; `/work` has not been run against a live contract yet.
@@ -848,4 +904,3 @@ MIT — see [LICENSE](LICENSE).
   metadata, milestone submit preview and `confirm_draft` have not been run live yet.
   The upload reminder, model-drafted client note and payment-release notice are tested
   against the fake server and fake model only.
-- GUI control is deliberately absent.

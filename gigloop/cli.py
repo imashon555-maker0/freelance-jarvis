@@ -155,6 +155,8 @@ def cmd_expire(_args: argparse.Namespace) -> int:
 
 
 def cmd_serve(_args: argparse.Namespace) -> int:
+    from .runtime import build_parts, make_application
+
     settings = Settings.from_env()
     if not settings.allowed_user_ids:
         print(
@@ -163,145 +165,17 @@ def cmd_serve(_args: argparse.Namespace) -> int:
         )
         return 2
 
-    from .mcp.oauth import TokenStore
-    from .telegram_bot import PollConfig, build_application
-
-    db = _open_db(settings)
-    gate = ApprovalGate(db, settings.approval_ttl_minutes)
-    model = build_model(settings)
-
-    # Live jobs and a live submitter only when we are actually signed in; otherwise the
-    # bot runs fixtures and refuses to pretend a fixture job was submitted.
-    source = Fixtures()
-    sender = None
-    reply_sender = None
-    chat_client = None
-    connects_reader = None
-    if TokenStore(settings.upwork_token_path).load() is not None:
-        from .mcp.upwork import UpworkJobSource, connects_balance
-        from .submit import send_reply_action, submit_action
-
-        client, _store = _upwork_client(settings)
-        source = UpworkJobSource(
-            client,
-            days_posted=settings.upwork_days_posted,
-            verified_payment_only=settings.upwork_verified_payment_only,
-            keywords=settings.upwork_search_keywords,
-        )
-        chat_client = client
-
-        def connects_reader():
-            return connects_balance(client.dashboard())
-
-        def sender(action):  # deliberately replaces the None placeholder
-            return submit_action(client=client, action=action, db=db)
-
-        def reply_sender(action):  # sends one approved client reply
-            return send_reply_action(client=client, action=action)
-
-        def work_runner(contract_id, line="web", chat_id=0):
-            from .contract import work_for_contract
-            from .delivery import propose_delivery
-
-            result = work_for_contract(
-                client,
-                contract_id,
-                model=model,
-                workspace=Path("work") / contract_id,
-                line=line,
-            )
-            action, note = propose_delivery(
-                client=client,
-                db=db,
-                gate=gate,
-                contract_id=contract_id,
-                result=result,
-                chat_id=chat_id,
-            )
-            return result, action, note
-
-        def delivery_start_sender(action):
-            from .delivery import start_delivery
-
-            return start_delivery(client=client, action=action)
-
-        def delivery_submit_sender(action):
-            from .delivery import submit_delivery
-
-            return submit_delivery(client=client, action=action, db=db)
-    else:
+    parts = build_parts(settings)
+    if not parts.signed_in:
         print(
             "no Upwork tokens found: /sweep runs fixture jobs and approvals cannot submit.\n"
             "Run `gigloop upwork login` first."
         )
 
-    application = build_application(settings, db, gate)
-
-    # These two run in a worker thread (so the bot stays responsive), and sqlite3
-    # connections belong to the thread that made them: each call opens its own.
-    def sweep(chat_id_for_notify: int):
-        worker_db = Database(settings.db_path)
-        try:
-            result = run_sweep(
-                source=source,
-                db=worker_db,
-                gate=ApprovalGate(worker_db, settings.approval_ttl_minutes),
-                model=model,
-                profile=DEFAULT_PROFILE,
-                settings=settings,
-                chat_id=chat_id_for_notify,
-                connect_balance=connects_reader() if connects_reader else None,
-            )
-            print(result.summary())
-            return result.queued
-        finally:
-            worker_db.close()
-
-    def chat(chat_id_for_notify: int):
-        from .chat import run_chat
-
-        worker_db = Database(settings.db_path)
-        try:
-            result = run_chat(
-                client=chat_client,
-                db=worker_db,
-                gate=ApprovalGate(worker_db, settings.approval_ttl_minutes),
-                model=model,
-                profile=DEFAULT_PROFILE,
-                settings=settings,
-                chat_id=chat_id_for_notify,
-            )
-            print(result.summary())
-            return result.queued
-        finally:
-            worker_db.close()
-
-    application.bot_data["profile"] = DEFAULT_PROFILE
-    application.bot_data["sweep"] = sweep
-    application.bot_data["send_proposal"] = sender
-    if chat_client is not None:
-        application.bot_data["chat"] = chat
-        application.bot_data["send_reply"] = reply_sender
-        application.bot_data["work"] = work_runner
-        application.bot_data["send_delivery_start"] = delivery_start_sender
-        application.bot_data["send_delivery_submit"] = delivery_submit_sender
-
-    if sender is not None and settings.poll_interval_seconds > 0:
-        # The owner is the first allowed id; in a private chat that is also the chat id.
-        application.bot_data["poll"] = PollConfig(
-            source=source,
-            model=model,
-            profile=DEFAULT_PROFILE,
-            db_path=settings.db_path,
-            chat_id=min(settings.allowed_user_ids),
-            interval_seconds=float(settings.poll_interval_seconds),
-            messages=chat_client,
-            deliveries=chat_client,
-            connects=connects_reader,
-        )
-    elif settings.poll_interval_seconds <= 0:
+    application = make_application(settings, parts)
+    if settings.poll_interval_seconds <= 0:
         print("POLL_INTERVAL_SECONDS=0: background polling is off; /sweep still works.")
-    else:
+    elif not parts.signed_in:
         print(
             "background polling is off until you sign in to Upwork "
             "(`gigloop upwork login`); /sweep still works."

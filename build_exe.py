@@ -27,7 +27,14 @@ DIST = ROOT / "dist"
 NAME = "GigloopSetup"
 
 # What the executable carries inside itself, so a stranger needs nothing else.
-PAYLOAD_ITEMS = ("gigloop", "setup_app", "pyproject.toml", "README.md", ".env.example")
+PAYLOAD_ITEMS = (
+    "gigloop",
+    "setup_app",
+    "workjarvis",
+    "pyproject.toml",
+    "README.md",
+    ".env.example",
+)
 
 IGNORE = shutil.ignore_patterns(
     ".git",

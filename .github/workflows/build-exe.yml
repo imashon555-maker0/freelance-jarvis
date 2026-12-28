@@ -41,6 +41,7 @@ jobs:
           $checks = @(
             "gigloop\cli.py",
             "setup_app\static\index.html",
+            "workjarvis\static\index.html",
             ".env",
             ".venv\Scripts\python.exe",
             ".venv\Scripts\gigloop.exe",

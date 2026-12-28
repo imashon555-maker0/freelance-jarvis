@@ -505,6 +505,8 @@ def build_application(settings: Settings, db: Database, gate: ApprovalGate):
         await query.edit_message_text("Unknown action.")
 
     async def on_startup(application) -> None:
+        # Other surfaces (the WorkJarvis app) use this loop to send cards while the bot runs.
+        application.bot_data["loop"] = asyncio.get_running_loop()
         config = application.bot_data.get("poll")
         if config is None:
             return
