@@ -6,6 +6,7 @@ These tests never touch the network, never run pip, and never write outside tmp_
 from __future__ import annotations
 
 import json
+import os
 import threading
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -59,6 +60,10 @@ def test_write_env_strips_a_utf8_bom(tmp_path):
 def test_env_file_is_owner_only(tmp_path):
     env = tmp_path / ".env"
     write_env(env, {"TELEGRAM_BOT_TOKEN": "1:secret"})
+    if os.name == "nt":
+        # Windows locks the file with an ACL, not mode bits. The installer workflow
+        # checks that ACL on a real Windows runner.
+        return
     assert env.stat().st_mode & 0o077 == 0
 
 
